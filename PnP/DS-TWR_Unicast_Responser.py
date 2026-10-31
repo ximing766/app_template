@@ -944,14 +944,17 @@ def write_to_serial_port():
                       "".join("{:02x} ".format(x) for x in uci_command))
             else:
                 output("NXPUCIX => " + "".join("{:02x} ".format(x) for x in uci_command))
-            
+
             try:
                 serial_port.write(serial.to_bytes(usb_out_packet))
-            except:
-                output("Fail to write on serial port")
-            
+            except Exception as e:
+                output(f"(!) Serial port error while writing: {type(e).__name__}: {e}")
+                write_wait.release()
+                session_status.set_all()
+                break
+
             # Wait the reception of RSP or timeout of 0.25s before allowing send of new CMD
-            notified = write_wait.wait(0.25)  
+            notified = write_wait.wait(0.25)
             if (not (notified)): retry_cmd = True     # Repeat command if timeout
         write_wait.release()
     
@@ -1005,20 +1008,32 @@ def read_from_serial_port():
     while (not stop_read_thread):
         if serial_port.isOpen():
             if serial_port.isOpen():
-                uci_hdr = serial_port.read(4)    # Read header of UCI frame
+                try:
+                    uci_hdr = serial_port.read(4)    # Read header of UCI frame
+                except Exception as e:
+                    output(f"(!) Serial port error while reading header: {type(e).__name__}: {e}")
+                    session_status.set_all()
+                    break
+
                 write_wait.acquire()             # Acquire Lock to avoid mixing in output
                 if len(uci_hdr) == 4:
                     # Reset invalid header counter
                     invalid_header = 0
-                    
+
                     count = uci_hdr[3]
                     if (uci_hdr[1] & 0x80) == 0x80:
                         # Extended length
                         count = int((uci_hdr[3] << 8) + uci_hdr[2])
-                    
+
                     if count > 0:
                         if serial_port.isOpen():
-                            uci_payload = serial_port.read(count)    # Read payload of UCI frame
+                            try:
+                                uci_payload = serial_port.read(count)    # Read payload of UCI frame
+                            except Exception as e:
+                                output(f"(!) Serial port error while reading payload: {type(e).__name__}: {e}")
+                                write_wait.release()
+                                session_status.set_all()
+                                break
                             
                             if (is_timestamp):
                                 is_stored = output(datetime.now().isoformat(sep=" ", timespec="milliseconds") + \

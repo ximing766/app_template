@@ -126,13 +126,13 @@ class BoardCard(QFrame):
 
         layout.addLayout(text_layout, 1)
 
-        # COM port selector
+        # Keep connection controls on one baseline with the action buttons.
         self.port_combo = QComboBox()
         self.port_combo.setFixedWidth(150)
         self.port_combo.setMinimumHeight(32)
         self.port_combo.setToolTip("Serial port for this board")
         self.port_combo.currentIndexChanged.connect(self._update_action_state)
-        layout.addLayout(self._captioned("Port", self.port_combo))
+        layout.addWidget(self.port_combo, 0, Qt.AlignVCenter)
 
         # Baudrate selector (editable so an unusual rate can be typed in)
         self.baud_combo = QComboBox()
@@ -154,7 +154,7 @@ class BoardCard(QFrame):
             self.baud_combo.addItem(str(baud), baud)
         self.baud_combo.setEditText(str(DEFAULT_BAUDRATE))
         self.baud_combo.setToolTip("Baudrate (the PnP scripts default to 460800)")
-        layout.addLayout(self._captioned("Baud", self.baud_combo))
+        layout.addWidget(self.baud_combo, 0, Qt.AlignVCenter)
 
         # Viki decoder toggle
         self.viki_check = QCheckBox("Viki")
@@ -566,13 +566,12 @@ class SerialPage(BasePage):
             QPushButton {{
                 background-color: {'#48515e' if not is_light else '#ffffff'};
                 color: {colors['text']};
-                border: 1px solid {'#718092' if not is_light else '#c3ccdf'};
+                border: none;
                 border-radius: 5px;
                 padding: 5px 11px;
             }}
             QPushButton:hover {{
                 background-color: {'#5a6675' if not is_light else '#f5f6f9'};
-                border-color: {'#8c9aaa' if not is_light else '#9baabd'};
             }}
             QPushButton:pressed {{
                 background-color: {'#343c47' if not is_light else '#e2e9f7'};
@@ -580,7 +579,6 @@ class SerialPage(BasePage):
             QPushButton:disabled {{
                 color: {'#87919d' if not is_light else '#9aa3ad'};
                 background-color: {'#303740' if not is_light else '#eceff2'};
-                border-color: {'#444e5a' if not is_light else '#d9dee4'};
             }}
         """)
         if hasattr(self, "_console"):

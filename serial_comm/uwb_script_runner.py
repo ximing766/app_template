@@ -274,24 +274,25 @@ class UwbScriptRunner(QObject):
     def stop(self) -> None:
         """Stop the session gracefully, then release the serial handle.
 
-        The script listens on stdin for ``STOP`` and answers it with its normal
-        RANGE_STOP / SESSION_DEINIT sequence, so the board is left in a clean
-        state. If it does not react (or stdin is unavailable), fall back to
-        terminate/kill so the port is never left locked.
+        When PnP mode (start_then_exit), the process exits on its own after the
+        configured delay. When Monitor mode, we attempt to signal stdin closure
+        (which causes start_stop_listener to exit). If the process doesn't finish
+        quickly, terminate it.
         """
         py = self._py
         if py is not None and py.state() != QProcess.NotRunning:
             try:
                 py.write(b"STOP\n")
-                py.waitForBytesWritten(300)
+                py.waitForBytesWritten(100)
                 py.closeWriteChannel()
             except Exception:
                 pass
-            if not py.waitForFinished(1800):
+            # Reduced timeout: process should exit quickly since stdin is closed
+            if not py.waitForFinished(800):
                 py.terminate()
-                if not py.waitForFinished(900):
+                if not py.waitForFinished(300):
                     py.kill()
-                    py.waitForFinished(900)
+                    py.waitForFinished(300)
 
         self._shutdown_viki()
         # ``finished`` normally already cleared this; guard for the case where
@@ -348,11 +349,11 @@ class UwbScriptRunner(QObject):
         ]
         if self.mode == self.MODE_MONITOR:
             # Monitor only: open port and print what arrives, no UCI command sent
-            args.append("monitor")
+            args.append("monitor-only")
         else:
-            # Configure and start ranging, then exit after a few seconds so the
-            # board keeps ranging and the port is free again.
-            args.extend([f"exit-after={self.EXIT_AFTER_SECONDS}"])
+            # Configure and start ranging, then let the board keep ranging while
+            # this process exits so the port is free for the Open pass.
+            args.extend(["start-then-exit", f"exit-after={self.EXIT_AFTER_SECONDS}"])
         self._py.setArguments(args)
         self._py.setWorkingDirectory(self._pnp)
 
@@ -363,6 +364,9 @@ class UwbScriptRunner(QObject):
         env.insert("MPLBACKEND", "Agg")
         self._py.setProcessEnvironment(env)
         self._apply_no_console(self._py)
+
+        # Redirect stdin to null device so the script's start_stop_listener() doesn't block
+        self._py.setStandardInputFile(QProcess.nullDevice())
 
         self._py.readyReadStandardOutput.connect(self._on_py_stdout)
         self._py.readyReadStandardError.connect(self._on_py_stderr)

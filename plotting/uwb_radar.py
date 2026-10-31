@@ -22,7 +22,8 @@ class UwbRadarWidget(QWidget):
     _SAMPLE_RE = re.compile(
         r"Dist:\s*(-?\d+(?:\.\d+)?).*?Azimuth:\s*(-?\d+(?:\.\d+)?)"
     )
-    MAX_RANGE_CM = 1000.0
+    MAX_RANGE_CM = 500.0      # Maximum display range (clipped at 300 in radar)
+    RADAR_RANGE_CM = 300.0    # Range shown in radar display
     MAX_JUMP_CM = 250.0
     MAX_ANGLE_JUMP = 100.0
     SMOOTHING = 0.32
@@ -45,7 +46,8 @@ class UwbRadarWidget(QWidget):
         self.apply_theme(is_light)
 
     def _advance_animation(self):
-        self._animation_phase = (self._animation_phase + 0.018) % 1.0
+        # Animation removed - no ripples needed
+        self._animation_phase = (self._animation_phase + 0.035) % 1.0
         self.update()
 
     def feed(self, text: str):
@@ -136,23 +138,17 @@ class UwbRadarWidget(QWidget):
 
         side = max(80.0, min(self.width() - 52.0, self.height() * 1.75))
         radius = side / 2.0
-        center = QPointF(self.width() / 2.0, 24.0)
+        center = QPointF(self.width() / 2.0, 50.0)  # Moved down from 24.0 to 50.0
         if center.y() + radius > self.height() - 12:
             radius = max(40.0, self.height() - center.y() - 12.0)
-        pixels_per_cm = radius / self.MAX_RANGE_CM
+        pixels_per_cm = radius / self.RADAR_RANGE_CM
 
-        # Animated ambient ripple rings, clipped by the lower-half radar path.
+        # Ripple effect removed - no animated rings
         painter.save()
         clip = self._polar_path(center, radius, -90, 90)
         clip.lineTo(center)
         clip.closeSubpath()
         painter.setClipPath(clip)
-        for ring_index in range(4):
-            fraction = (self._animation_phase + ring_index / 4.0) % 1.0
-            ring_radius = radius * fraction
-            alpha = int(76 * (1.0 - fraction) ** 1.6)
-            painter.setPen(QPen(QColor(line.red(), line.green(), line.blue(), alpha), 1.4))
-            painter.drawEllipse(center, ring_radius, ring_radius)
         painter.restore()
 
         painter.setPen(QPen(grid, 1, Qt.DashLine))
@@ -169,7 +165,7 @@ class UwbRadarWidget(QWidget):
         painter.drawText(QPointF(center.x() + radius + 6, center.y() + 18), "90°")
         for fraction in (0.25, 0.5, 0.75, 1.0):
             painter.drawText(QPointF(center.x() + 7, center.y() + radius * fraction),
-                             f"{self.MAX_RANGE_CM * fraction:.0f} cm")
+                             f"{self.RADAR_RANGE_CM * fraction:.0f} cm")
 
         to_point = lambda p: QPointF(
             center.x() + p[0] * pixels_per_cm,
@@ -185,33 +181,33 @@ class UwbRadarWidget(QWidget):
         painter.setPen(QPen(origin_color, 2))
         painter.setBrush(origin_color)
         painter.drawEllipse(center, 5, 5)
-        painter.drawText(QPointF(center.x() + 9, center.y() - 8), "Origin")
+        # Origin label removed to avoid overlap
 
         if self._target is not None:
             target = to_point(self._target)
             painter.setPen(QPen(line, 2))
             painter.drawLine(center, target)
 
-            # Golden animated halo around the blue target point.
-            pulse = 10.0 + 7.0 * (0.5 + 0.5 * math.sin(self._animation_phase * math.tau))
-            alpha = int(55 + 85 * (0.5 + 0.5 * math.sin(self._animation_phase * math.tau)))
-            painter.setPen(QPen(QColor(gold.red(), gold.green(), gold.blue(), alpha), 2.5))
-            painter.setBrush(Qt.NoBrush)
-            painter.drawEllipse(target, pulse, pulse)
-            painter.setPen(QPen(QColor(gold.red(), gold.green(), gold.blue(), 190), 1))
-            painter.drawEllipse(target, pulse + 5, pulse + 5)
+            # Static target point without animated halo
             painter.setPen(QPen(blue, 2))
             painter.setBrush(blue)
-            painter.drawEllipse(target, 5, 5)
+            painter.drawEllipse(target, 6, 6)
 
-        painter.setPen(QPen(text, 1))
-        if self._target is None:
-            label = "Waiting for valid range and azimuth data"
-        else:
-            age = max(0.0, time.monotonic() - self._last_sample_time)
-            state = "Live" if age < 2.0 else "Stale"
-            label = f"{state}   {self._distance_cm:.0f} cm   {self._azimuth_deg:.1f}°"
-        painter.drawText(12, self.height() - 12, label)
+        # Draw distance and azimuth at the top center in large bold blue text
+        if self._target is not None:
+            painter.setPen(QPen(blue, 1))
+            font = painter.font()
+            font.setPointSize(16)
+            font.setBold(True)
+            painter.setFont(font)
+
+            data_text = f"{self._distance_cm:.0f} cm   {self._azimuth_deg:.1f}°"
+            metrics = painter.fontMetrics()
+            text_width = metrics.horizontalAdvance(data_text)
+            x = (self.width() - text_width) / 2.0
+            y = 15
+            painter.drawText(int(x), int(y), data_text)
+
         painter.end()
 
 
