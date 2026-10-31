@@ -1,41 +1,60 @@
 # -*- coding: utf-8 -*-
-"""Serial port page for production testing.
+"""UWB ranging console page.
 
-One control row is generated per detected serial port. Rows refresh
-automatically while the page is visible; connections are only closed by the
-user or when the device reports an error/loss — navigating away never closes
-a port.
+Two boards share the same base firmware. This page configures each board with
+its own COM port / baudrate and launches the matching NXP PnP script:
 
-The console at the bottom mirrors the traffic of the first connected port; when
-that port is closed, the next connected port takes over.
+* board 1 -> ``DS-TWR_Unicast_Initiator.py``  (Initiator)
+* board 2 -> ``DS-TWR_Unicast_Responser.py``  (Responder)
+
+The raw UCI traffic can optionally be decoded through ``viki.pl`` (a per-board
+"Viki" toggle) and is streamed into a live log. The bottom area can be switched
+between the shared log and realtime radar target view.
+
+Notes
+-----
+* ``PnP`` configures the board, starts ranging and exits after a few seconds.
+  The firmware keeps ranging, so the serial port is free again immediately.
+* ``Open`` only opens the port and prints what arrives; it never sends a UCI
+  command, so it can watch a board that PnP already started.
+* The scripts open the serial port themselves, so the page does not use
+  :class:`SerialManager`; it drives :class:`UwbScriptRunner` child processes.
+* The log shows the Initiator whenever it is busy, otherwise the Responder.
+* Ports are enumerated off the GUI thread by :class:`PortScanner`.
 """
 
 import os
 import re
-import time
 
 from PySide6.QtCore import Qt, Signal, Slot
 from PySide6.QtGui import QIntValidator
 from PySide6.QtWidgets import (
-    QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel, QPlainTextEdit,
-    QPushButton, QScrollArea, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel,
+    QPlainTextEdit, QPushButton, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from pages.base_page import BasePage
+from plotting.uwb_radar import UwbRadarPanel
 from serial_comm.port_scanner import PortScanner
-from serial_comm.serial_config import COMMON_BAUDRATES, SerialConfig
-from serial_comm.serial_manager import SerialManager
+from serial_comm.serial_config import COMMON_BAUDRATES
+from serial_comm.uwb_script_runner import DEFAULT_BAUDRATE, UwbScriptRunner
 
-DEFAULT_BAUDRATE = 115200
 REFRESH_INTERVAL_MS = 2000
-MAX_LOG_BLOCKS = 2000
+MAX_LOG_BLOCKS = 5000
 
-# Theme tokens shared with the rest of the app (home card / settings page look).
+ROLE_ORDER = ("initiator", "responder")
+ROLE_TITLE = {"initiator": "Initiator", "responder": "Responder"}
+ROLE_DESC = {
+    "initiator": "Initiator",
+    "responder": "Responder",
+}
+
+# Theme tokens shared with the rest of the app.
 CARD_COLORS = {
     False: {"bg": "rgba(40, 44, 52, 0.55)", "border": "rgba(255, 255, 255, 0.08)",
-            "muted": "#9aa3b0", "log_text": "#c3ccdf"},
+            "muted": "#9aa3b0", "log_text": "#c3ccdf", "text": "#e8ecf0"},
     True: {"bg": "rgba(255, 255, 255, 0.65)", "border": "rgba(0, 0, 0, 0.08)",
-           "muted": "#6b7280", "log_text": "#2c3e50"},
+           "muted": "#6b7280", "log_text": "#2c3e50", "text": "#2c3e50"},
 }
 STATUS_COLORS = {
     False: {"on": "#4CAF50", "off": "#9aa3b0", "error": "#e06c75", "warn": "#e5c07b"},
@@ -48,36 +67,45 @@ _CHEVRON_PATH = os.path.join(
 ).replace("\\", "/")
 
 
-class SerialPortRow(QFrame):
-    """Control row for a single serial port."""
+def _port_sort_key(name: str):
+    return [int(part) if part.isdigit() else part.lower()
+            for part in re.split(r"(\d+)", name)]
 
-    connect_requested = Signal(str)      # port name
-    disconnect_requested = Signal(str)   # port name
 
-    def __init__(self, port_name: str, description: str, baudrates, current_baud: int,
-                 is_light: bool = False, parent=None):
+# ----------------------------------------------------------------------
+# Board configuration card
+# ----------------------------------------------------------------------
+
+class BoardCard(QFrame):
+    """One board's configuration row (port, baud, viki and actions)."""
+
+    range_toggle = Signal(str, str, int, bool)      # role, port, baud, viki
+    range_stop = Signal(str)                        # role
+    monitor_toggle = Signal(str, str, int, bool)
+    monitor_stop = Signal(str)                      # role
+
+    def __init__(self, role: str, is_light: bool = False, parent=None):
         super().__init__(parent)
-        self.port_name = port_name
-        self.port_id = None
-        self._status = "off"          # off | on | error | warn
+        self.role = role
         self._is_light = is_light
-        self._detected = True
+        self._mode = None
+        self._status = "Idle"
 
-        self.setObjectName("serial_port_row")
+        self.setObjectName(f"board_card_{role}")
         self.setFrameShape(QFrame.NoFrame)
-        self._build_ui(description, baudrates, current_baud)
+        self._build_ui()
         self.apply_theme(is_light)
 
     # ------------------------------------------------------------------
     # UI
     # ------------------------------------------------------------------
 
-    def _build_ui(self, description: str, baudrates, current_baud: int):
+    def _build_ui(self):
         layout = QHBoxLayout(self)
         layout.setContentsMargins(16, 12, 16, 12)
-        layout.setSpacing(12)
+        layout.setSpacing(14)
 
-        self.status_dot = QLabel("●")
+        self.status_dot = QLabel("\u25cf")
         self.status_dot.setFixedWidth(14)
         self.status_dot.setAlignment(Qt.AlignCenter)
         layout.addWidget(self.status_dot)
@@ -86,57 +114,136 @@ class SerialPortRow(QFrame):
         text_layout.setContentsMargins(0, 0, 0, 0)
         text_layout.setSpacing(2)
 
-        self.name_label = QLabel(self.port_name)
-        self.name_label.setStyleSheet("font-size: 14px; font-weight: 600; background: transparent;")
-        text_layout.addWidget(self.name_label)
+        self.title_label = QLabel(ROLE_TITLE[self.role])
+        self.title_label.setStyleSheet(
+            "font-size: 14px; font-weight: 600; background: transparent;"
+        )
+        text_layout.addWidget(self.title_label)
 
-        self.desc_label = QLabel(description or "Serial device")
+        self.desc_label = QLabel(ROLE_DESC[self.role])
         self.desc_label.setStyleSheet("font-size: 11px; background: transparent;")
         text_layout.addWidget(self.desc_label)
 
         layout.addLayout(text_layout, 1)
 
+        # COM port selector
+        self.port_combo = QComboBox()
+        self.port_combo.setFixedWidth(150)
+        self.port_combo.setMinimumHeight(32)
+        self.port_combo.setToolTip("Serial port for this board")
+        self.port_combo.currentIndexChanged.connect(self._update_action_state)
+        layout.addLayout(self._captioned("Port", self.port_combo))
+
+        # Baudrate selector (editable so an unusual rate can be typed in)
         self.baud_combo = QComboBox()
         self.baud_combo.setEditable(True)
-        self.baud_combo.setFixedWidth(110)
+        self.baud_combo.setFixedWidth(112)
         self.baud_combo.setMinimumHeight(32)
         self.baud_combo.setValidator(QIntValidator(50, 4000000, self.baud_combo))
         self.baud_combo.lineEdit().setAlignment(Qt.AlignCenter)
         self.baud_combo.lineEdit().setStyleSheet(
             "background: transparent; border: none; selection-background-color: transparent;"
         )
-        # Base page QSS pads combos by 20px on the left; the value is centered
-        # here so the padding only makes it look shifted.
         self.baud_combo.setStyleSheet(
             "QComboBox { padding-left: 4px; padding-right: 4px; }"
             "QComboBox::drop-down { border: none; width: 20px; }"
             f"QComboBox::down-arrow {{ image: url('{_CHEVRON_PATH}'); width: 10px; height: 6px; "
             "margin-right: 4px; }"
         )
-        for baud in baudrates:
+        for baud in COMMON_BAUDRATES:
             self.baud_combo.addItem(str(baud), baud)
-        self.baud_combo.setEditText(str(current_baud))
-        layout.addWidget(self.baud_combo)
+        self.baud_combo.setEditText(str(DEFAULT_BAUDRATE))
+        self.baud_combo.setToolTip("Baudrate (the PnP scripts default to 460800)")
+        layout.addLayout(self._captioned("Baud", self.baud_combo))
 
-        self.action_btn = QPushButton("Connect")
-        self.action_btn.setFixedWidth(110)
+        # Viki decoder toggle
+        self.viki_check = QCheckBox("Viki")
+        self.viki_check.setCursor(Qt.PointingHandCursor)
+        self.viki_check.setToolTip(
+            "Decode the raw UCI traffic through viki.pl.\n"
+            "Off keeps the plain raw log."
+        )
+        viki_box = QVBoxLayout()
+        viki_box.setContentsMargins(0, 0, 0, 0)
+        viki_box.setSpacing(2)
+        viki_box.addStretch()
+        viki_box.addWidget(self.viki_check)
+        viki_box.addStretch()
+        layout.addLayout(viki_box)
+
+        # Open watches the port only; PnP configures the board and ranges.
+        self.action_btn = QPushButton("Open")
+        self.action_btn.setFixedWidth(84)
         self.action_btn.setMinimumHeight(32)
         self.action_btn.setCursor(Qt.PointingHandCursor)
+        self.action_btn.setEnabled(False)
+        self.action_btn.setToolTip(
+            "Open the port and stream its log without sending any UCI command"
+        )
         self.action_btn.clicked.connect(self._on_action_clicked)
-        layout.addWidget(self.action_btn)
 
-    def _on_action_clicked(self):
-        if self.port_id:
-            self.disconnect_requested.emit(self.port_name)
-        else:
-            self.connect_requested.emit(self.port_name)
+        self.configure_btn = QPushButton("PnP")
+        self.configure_btn.setFixedWidth(72)
+        self.configure_btn.setMinimumHeight(32)
+        self.configure_btn.setCursor(Qt.PointingHandCursor)
+        self.configure_btn.setEnabled(False)
+        self.configure_btn.setToolTip(
+            "Configure the board and start ranging (click again to stop)"
+        )
+        self.configure_btn.clicked.connect(self._on_configure_clicked)
+
+        action_box = QHBoxLayout()
+        action_box.setContentsMargins(0, 0, 0, 0)
+        action_box.setSpacing(6)
+        action_box.addWidget(self.action_btn)
+        action_box.addWidget(self.configure_btn)
+        layout.addLayout(action_box)
+
+    @staticmethod
+    def _captioned(caption: str, widget: QWidget) -> QVBoxLayout:
+        box = QVBoxLayout()
+        box.setContentsMargins(0, 0, 0, 0)
+        box.setSpacing(2)
+        label = QLabel(caption)
+        label.setStyleSheet("font-size: 10px; background: transparent;")
+        box.addWidget(label)
+        box.addWidget(widget)
+        return box
 
     # ------------------------------------------------------------------
-    # State
+    # Ports
     # ------------------------------------------------------------------
 
-    def baudrate(self) -> int:
-        """Current baudrate typed/selected by the user."""
+    def set_ports(self, ports):
+        """Refresh the COM list, preserving the current selection."""
+        current = self.port_combo.currentData()
+        devices = [d for d, _ in ports]
+        desc_map = dict(ports)
+
+        self.port_combo.blockSignals(True)
+        self.port_combo.clear()
+        self.port_combo.addItem("\u2014 select port \u2014", "")
+        for device in sorted(devices, key=_port_sort_key):
+            self.port_combo.addItem(device, device)
+            idx = self.port_combo.count() - 1
+            self.port_combo.setItemData(idx, desc_map.get(device, ""), Qt.ToolTipRole)
+
+        if current and current in devices:
+            pos = self.port_combo.findData(current)
+            if pos >= 0:
+                self.port_combo.setCurrentIndex(pos)
+        self.port_combo.blockSignals(False)
+        self._update_action_state()
+
+    def set_selected_port(self, device: str):
+        pos = self.port_combo.findData(device)
+        if pos >= 0:
+            self.port_combo.setCurrentIndex(pos)
+
+    def current_port(self) -> str:
+        return self.port_combo.currentData() or ""
+
+    def current_baud(self) -> int:
         try:
             value = int(self.baud_combo.currentText().strip())
             if 50 <= value <= 4000000:
@@ -145,79 +252,152 @@ class SerialPortRow(QFrame):
             pass
         return DEFAULT_BAUDRATE
 
-    def set_connected(self, port_id: str):
-        self.port_id = port_id
-        self._status = "on"
-        self.baud_combo.setEnabled(False)
-        self.action_btn.setText("Disconnect")
-        self._refresh()
+    def viki_enabled(self) -> bool:
+        return self.viki_check.isChecked()
 
-    def set_disconnected(self, status: str = "off"):
-        self.port_id = None
-        self._status = status
-        self.baud_combo.setEnabled(True)
-        self.action_btn.setText("Connect")
-        self._refresh()
+    # ------------------------------------------------------------------
+    # State
+    # ------------------------------------------------------------------
 
-    def set_detected(self, detected: bool, description: str = ""):
-        self._detected = detected
-        if description:
-            self.desc_label.setText(description)
-        if not self.port_id:
-            self.name_label.setEnabled(detected)
-        self._refresh()
+    def set_mode(self, mode):
+        """Reflect the running mode: ``None``, ``"range"`` or ``"monitor"``."""
+        self._mode = mode
+        self.port_combo.setEnabled(mode is None)
+        self.baud_combo.setEnabled(mode is None)
+        self.viki_check.setEnabled(mode is None)
+        self.action_btn.setText("Close" if mode == "monitor" else "Open")
+        self.configure_btn.setText("Stop" if mode == "range" else "PnP")
+        self.action_btn.setToolTip(
+            "Close the log stream" if mode == "monitor"
+            else "Open the port and stream its log without sending any UCI command"
+        )
+        self.configure_btn.setToolTip(
+            "Stop the ranging session" if mode == "range"
+            else "Configure the board and start ranging (click again to stop)"
+        )
+        self._update_action_state()
+        self._refresh_dot()
+
+    def _update_action_state(self):
+        has_port = bool(self.current_port())
+        if self._mode == "monitor":
+            self.action_btn.setEnabled(True)
+            self.configure_btn.setEnabled(False)
+        elif self._mode == "range":
+            self.action_btn.setEnabled(False)
+            self.configure_btn.setEnabled(True)
+        else:
+            self.action_btn.setEnabled(has_port)
+            self.configure_btn.setEnabled(has_port)
+
+    def set_other_configuring(self, is_configuring: bool):
+        """Disable PnP button if the other board is configuring."""
+        if self._mode is None:
+            self.configure_btn.setEnabled(not is_configuring and bool(self.current_port()))
+            if is_configuring:
+                self.configure_btn.setToolTip(
+                    "Wait for the other board to finish configuring"
+                )
+            else:
+                self.configure_btn.setToolTip(
+                    "Configure the board and start ranging (click again to stop)"
+                )
+
+    def set_status_text(self, text: str):
+        """Set the dot's status caption (e.g. Running / Idle / Error)."""
+        self._status = text
+        self._refresh_dot()
+
+    def _on_action_clicked(self):
+        if self._mode == "monitor":
+            self.monitor_stop.emit(self.role)
+            return
+        self.monitor_toggle.emit(
+            self.role, self.current_port(), self.current_baud(), self.viki_enabled()
+        )
+
+    def _on_configure_clicked(self):
+        if self._mode == "range":
+            self.range_stop.emit(self.role)
+            return
+        self.range_toggle.emit(
+            self.role, self.current_port(), self.current_baud(), self.viki_enabled()
+        )
+
+    def _refresh_dot(self):
+        colors = STATUS_COLORS[self._is_light]
+        if self._mode:
+            color = colors["on"]
+        elif self._status == "Error":
+            color = colors["error"]
+        else:
+            color = colors["off"]
+        if self._mode == "range":
+            tooltip = "Ranging"
+        elif self._mode == "monitor":
+            tooltip = "Watching the log"
+        else:
+            tooltip = self._status
+        self.status_dot.setStyleSheet(f"color: {color}; background: transparent;")
+        self.status_dot.setToolTip(tooltip)
+
+    # ------------------------------------------------------------------
+    # Theme
+    # ------------------------------------------------------------------
 
     def apply_theme(self, is_light: bool):
         self._is_light = is_light
         colors = CARD_COLORS[is_light]
         self.setStyleSheet(
-            f"#serial_port_row {{ background-color: {colors['bg']}; "
+            f"#board_card_{self.role} {{ background-color: {colors['bg']}; "
             f"border: 1px solid {colors['border']}; border-radius: 10px; }}"
         )
         self.desc_label.setStyleSheet(
             f"font-size: 11px; color: {colors['muted']}; background: transparent;"
         )
-        self._refresh()
+        self.title_label.setStyleSheet(
+            f"font-size: 14px; font-weight: 600; color: {colors['text']}; "
+            "background: transparent;"
+        )
+        self._refresh_dot()
 
-    def _refresh(self):
-        colors = STATUS_COLORS[self._is_light]
-        if not self._detected and not self.port_id:
-            self.status_dot.setStyleSheet(f"color: {colors['warn']}; background: transparent;")
-        else:
-            self.status_dot.setStyleSheet(f"color: {colors[self._status]}; background: transparent;")
-        self.status_dot.setToolTip(self._status_text())
 
-    def _status_text(self) -> str:
-        if self.port_id:
-            return f"Connected ({self.port_id})"
-        if not self._detected:
-            return "Not detected"
-        if self._status == "error":
-            return "Error"
-        return "Disconnected"
+# ----------------------------------------------------------------------
+# Radar view
+# ----------------------------------------------------------------------
 
+# ----------------------------------------------------------------------
+# Page
+# ----------------------------------------------------------------------
 
 class SerialPage(BasePage):
-    """Serial port management page (auto-generated rows per detected port)."""
+    """Two-board UWB ranging control page."""
 
     def __init__(self, parent=None):
+        # State needed while init_content() builds the widgets.
+        self._cards = {}
+        self._runners = {}      # PnP: configure + start ranging, then exit by itself
+        self._monitors = {}     # Open: passive serial log only
+        self._mode = {role: None for role in ROLE_ORDER}
+        self._plot_mode = False
+        self._config_collapsed = False
+        self._active_role = None
+
         super().__init__("serial", parent)
 
-        self.serial_manager = SerialManager.instance()
-        self._rows = {}         # port name -> SerialPortRow
-        self._open_ports = {}   # port name -> port_id (insertion order == connect order)
-        self._baud_prefs = {}   # port name -> baudrate
-        self._log_port_id = None
-
-        # Scanning happens off the GUI thread; results arrive via a signal.
+        # Background port enumeration.
         self._scanner = PortScanner(REFRESH_INTERVAL_MS, self)
         self._scanner.ports_found.connect(self._on_ports_found)
         self._scanner.scan_failed.connect(self._on_scan_failed)
 
-        self._connect_manager_signals()
+        self._init_runners()
+
+        app = QApplication.instance()
+        if app is not None:
+            app.aboutToQuit.connect(self._shutdown_runners)
 
     # ------------------------------------------------------------------
-    # UI
+    # UI construction
     # ------------------------------------------------------------------
 
     def init_content(self):
@@ -227,385 +407,471 @@ class SerialPage(BasePage):
 
         container.addWidget(self._build_header())
 
-        # Scrollable port rows
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.NoFrame)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
-        scroll.setStyleSheet(
-            "QScrollArea { border: none; background: transparent; }"
-            "QScrollArea > QWidget > QWidget { background: transparent; }"
-        )
-        scroll.viewport().setAutoFillBackground(False)
+        self._config_panel = self._build_config_panel()
+        container.addWidget(self._config_panel)
 
-        rows_content = QWidget()
-        rows_content.setObjectName("serial_scroll_content")
-        rows_content.setStyleSheet("#serial_scroll_content { background: transparent; }")
+        self._bottom = self._build_bottom()
+        container.addWidget(self._bottom, 1)   # log / radar fills the remaining space
 
-        rows_layout = QVBoxLayout(rows_content)
-        rows_layout.setContentsMargins(0, 0, 0, 0)
-        rows_layout.setSpacing(8)
-
-        self._rows_layout = QVBoxLayout()
-        self._rows_layout.setContentsMargins(0, 0, 0, 0)
-        self._rows_layout.setSpacing(8)
-        rows_layout.addLayout(self._rows_layout)
-
-        self._empty_hint = QLabel(
-            "No serial ports detected.\n"
-            "Connect a device — the list refreshes automatically."
-        )
-        self._empty_hint.setAlignment(Qt.AlignCenter)
-        self._empty_hint.setMinimumHeight(100)
-        rows_layout.addWidget(self._empty_hint)
-
-        self._summary = QLabel("")
-        self._summary.setStyleSheet("font-size: 11px; background: transparent;")
-        rows_layout.addWidget(self._summary)
-
-        rows_layout.addStretch()
-        scroll.setWidget(rows_content)
-        container.addWidget(scroll, 1)
-
-        container.addWidget(self._build_console(), 0)
         self.layout.addLayout(container)
 
     def _build_header(self) -> QWidget:
         header = QWidget()
         header.setObjectName("serial_header")
-        # Selector-scoped: a bare "background: transparent" would cascade onto
-        # the Refresh button and erase its background.
         header.setStyleSheet("#serial_header { background: transparent; }")
-        header_layout = QHBoxLayout(header)
-        header_layout.setContentsMargins(0, 0, 0, 0)
-        header_layout.setSpacing(10)
+        layout = QHBoxLayout(header)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
 
-        title = QLabel("Serial Ports")
-        title.setStyleSheet("font-size: 18px; font-weight: 600; background: transparent;")
-        header_layout.addWidget(title)
-        header_layout.addStretch()
+        self._title = QLabel("UWB Ranging")
+        self._title.setStyleSheet(
+            "font-size: 18px; font-weight: 600; background: transparent;"
+        )
+        layout.addWidget(self._title)
+        layout.addStretch()
 
         self.refresh_btn = QPushButton("Refresh")
         self.refresh_btn.setFixedWidth(90)
         self.refresh_btn.setMinimumHeight(32)
         self.refresh_btn.setCursor(Qt.PointingHandCursor)
+        self.refresh_btn.setToolTip("Rescan serial ports")
         self.refresh_btn.clicked.connect(self._refresh_ports)
-        header_layout.addWidget(self.refresh_btn)
+        layout.addWidget(self.refresh_btn)
+
+        self.collapse_btn = QPushButton("\u25b2")
+        self.collapse_btn.setFixedWidth(40)
+        self.collapse_btn.setMinimumHeight(32)
+        self.collapse_btn.setCursor(Qt.PointingHandCursor)
+        self.collapse_btn.setToolTip("Collapse / expand board configuration")
+        self.collapse_btn.clicked.connect(self._toggle_config)
+        layout.addWidget(self.collapse_btn)
+
+        self.view_btn = QPushButton("Radar")
+        self.view_btn.setFixedWidth(76)
+        self.view_btn.setMinimumHeight(32)
+        self.view_btn.setCursor(Qt.PointingHandCursor)
+        self.view_btn.setToolTip("Switch between log and plot view")
+        self.view_btn.clicked.connect(self._toggle_view)
+        layout.addWidget(self.view_btn)
 
         return header
 
-    def _build_console(self) -> QWidget:
+    def _build_config_panel(self) -> QWidget:
+        is_light = self._get_current_theme().lower() == "light"
+        panel = QFrame()
+        panel.setObjectName("config_panel")
+        panel.setStyleSheet("#config_panel { background: transparent; }")
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(8)
+
+        for role in ROLE_ORDER:
+            card = BoardCard(role, is_light, panel)
+            card.range_toggle.connect(self._toggle_range)
+            card.monitor_toggle.connect(self._toggle_monitor)
+            card.range_stop.connect(self._stop_range)
+            card.monitor_stop.connect(self._stop_monitor)
+            self._cards[role] = card
+            layout.addWidget(card)
+
+        return panel
+
+    def _build_bottom(self) -> QWidget:
         card = QFrame()
-        card.setObjectName("serial_console_card")
+        card.setObjectName("output_card")
+        self._output_card = card
+        layout = QVBoxLayout(card)
+        layout.setContentsMargins(12, 10, 12, 12)
+        layout.setSpacing(8)
 
-        card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(16, 10, 16, 12)
-        card_layout.setSpacing(6)
+        toolbar = QHBoxLayout()
+        toolbar.setContentsMargins(0, 0, 0, 0)
+        toolbar.setSpacing(8)
 
-        title_row = QHBoxLayout()
-        title_row.setContentsMargins(0, 0, 0, 0)
-        title_row.setSpacing(8)
-
-        self._console_title = QLabel("Console")
-        self._console_title.setStyleSheet(
+        self._output_title = QLabel("Log")
+        self._source_label = QLabel("No board open")
+        self._source_label.setObjectName("serial_source")
+        self._source_label.setStyleSheet("font-size: 11px; background: transparent;")
+        toolbar.addWidget(self._output_title)
+        toolbar.addWidget(self._source_label)
+        self._output_title.setStyleSheet(
             "font-size: 12px; font-weight: 600; background: transparent;"
         )
-        title_row.addWidget(self._console_title)
-        title_row.addStretch()
+        toolbar.addStretch()
 
-        # HEX keeps every byte visible (0x0A / 0x0D never become line breaks).
-        self._hex_view = QCheckBox("HEX")
-        self._hex_view.setCursor(Qt.PointingHandCursor)
-        self._hex_view.setToolTip("Show raw bytes instead of decoded text")
-        self._hex_view.toggled.connect(self._on_view_mode_changed)
-        title_row.addWidget(self._hex_view)
+        self.autoscroll_check = QCheckBox("Auto-scroll")
+        self.autoscroll_check.setChecked(True)
+        self.autoscroll_check.setCursor(Qt.PointingHandCursor)
+        self.autoscroll_check.setToolTip("Keep the log pinned to the newest line")
+        toolbar.addWidget(self.autoscroll_check)
 
-        card_layout.addLayout(title_row)
+        self.clear_btn = QPushButton("Clear")
+        self.clear_btn.setFixedWidth(70)
+        self.clear_btn.setMinimumHeight(28)
+        self.clear_btn.setCursor(Qt.PointingHandCursor)
+        self.clear_btn.clicked.connect(self._clear_output)
+        toolbar.addWidget(self.clear_btn)
 
+        layout.addLayout(toolbar)
+
+        self._stack = QStackedWidget()
         self._console = QPlainTextEdit()
         self._console.setObjectName("serial_console")
         self._console.setReadOnly(True)
         self._console.setMaximumBlockCount(MAX_LOG_BLOCKS)
-        self._console.setMinimumHeight(150)
         self._console.setFrameShape(QFrame.NoFrame)
-        self._console.setPlaceholderText("Connect a port to see its traffic here.")
-        card_layout.addWidget(self._console)
+        self._console.setPlaceholderText(
+            "Open either board to stream its serial log here."
+        )
+        self._radar_panel = UwbRadarPanel(
+            self._get_current_theme().lower() == "light", card
+        )
+
+        self._stack.addWidget(self._console)
+        self._stack.addWidget(self._radar_panel)
+        self._stack.setCurrentWidget(self._console)
+        layout.addWidget(self._stack, 1)
 
         return card
+
+    # ------------------------------------------------------------------
+    # Style
+    # ------------------------------------------------------------------
 
     def apply_base_style(self, theme_name="dark"):
         super().apply_base_style(theme_name)
         is_light = theme_name.lower() == "light"
         colors = CARD_COLORS[is_light]
-        if hasattr(self, "_empty_hint"):
-            self._empty_hint.setStyleSheet(
-                f"font-size: 12px; color: {colors['muted']}; background: transparent;"
+
+        if hasattr(self, "_title"):
+            self._title.setStyleSheet(
+                f"font-size: 18px; font-weight: 600; color: {colors['text']}; "
+                "background: transparent;"
             )
-        if hasattr(self, "_summary"):
-            self._summary.setStyleSheet(
-                f"font-size: 11px; color: {colors['muted']}; background: transparent;"
-            )
-        if hasattr(self, "_console_title"):
-            self._console_title.setStyleSheet(
+        if hasattr(self, "_output_title"):
+            self._output_title.setStyleSheet(
                 f"font-size: 12px; font-weight: 600; color: {colors['muted']}; "
                 "background: transparent;"
             )
-        if hasattr(self, "_console"):
-            # QPlainTextEdit is not themed by BasePage (only QTextEdit is).
-            # NOTE: every brace must be doubled inside an f-string, otherwise
-            # Qt rejects the whole stylesheet.
-            self._console.setStyleSheet(
-                f"QPlainTextEdit#serial_console {{ background-color: {colors['bg']}; "
-                f"border: 1px solid {colors['border']}; border-radius: 8px; "
-                f"color: {colors['log_text']}; padding: 6px; "
-                "selection-background-color: #568af2; }"
+        if hasattr(self, "_source_label"):
+            self._source_label.setStyleSheet(
+                f"font-size: 11px; color: {colors['muted']}; background: transparent;"
             )
-        card = self.findChild(QFrame, "serial_console_card")
-        if card is not None:
-            card.setStyleSheet(
-                f"#serial_console_card {{ background-color: {colors['bg']}; "
+        if hasattr(self, "_output_card"):
+            self._output_card.setStyleSheet(
+                f"#output_card {{ background-color: {colors['bg']}; "
                 f"border: 1px solid {colors['border']}; border-radius: 10px; }}"
             )
-        for row in getattr(self, "_rows", {}).values():
-            row.apply_theme(is_light)
+        self.setStyleSheet(self.styleSheet() + f"""
+            QPushButton {{
+                background-color: {'#48515e' if not is_light else '#ffffff'};
+                color: {colors['text']};
+                border: 1px solid {'#718092' if not is_light else '#c3ccdf'};
+                border-radius: 5px;
+                padding: 5px 11px;
+            }}
+            QPushButton:hover {{
+                background-color: {'#5a6675' if not is_light else '#f5f6f9'};
+                border-color: {'#8c9aaa' if not is_light else '#9baabd'};
+            }}
+            QPushButton:pressed {{
+                background-color: {'#343c47' if not is_light else '#e2e9f7'};
+            }}
+            QPushButton:disabled {{
+                color: {'#87919d' if not is_light else '#9aa3ad'};
+                background-color: {'#303740' if not is_light else '#eceff2'};
+                border-color: {'#444e5a' if not is_light else '#d9dee4'};
+            }}
+        """)
+        if hasattr(self, "_console"):
+            self._console.setStyleSheet(
+                f"QPlainTextEdit {{ background-color: {colors['bg']}; "
+                f"border: 1px solid {colors['border']}; border-radius: 8px; "
+                f"color: {colors['log_text']}; padding: 8px; "
+                "selection-background-color: #568af2; }"
+            )
+        for card in self._cards.values():
+            card.apply_theme(is_light)
+        if hasattr(self, "_radar_panel"):
+            self._radar_panel.apply_theme(is_light)
 
     # ------------------------------------------------------------------
-    # Port list
+    # Runners
     # ------------------------------------------------------------------
 
-    @staticmethod
-    def _port_sort_key(name: str):
-        return [int(part) if part.isdigit() else part.lower()
-                for part in re.split(r"(\d+)", name)]
+    def _init_runners(self):
+        for role in ROLE_ORDER:
+            for mode, store in (
+                (UwbScriptRunner.MODE_RANGE, self._runners),
+                (UwbScriptRunner.MODE_MONITOR, self._monitors),
+            ):
+                runner = UwbScriptRunner(role, self, mode=mode)
+                runner.line_received.connect(self._on_runner_line)
+                runner.started.connect(
+                    lambda r, m=mode: self._on_session_started(m, r)
+                )
+                runner.stopped.connect(
+                    lambda r, c, m=mode: self._on_session_stopped(m, r, c)
+                )
+                runner.failed.connect(
+                    lambda r, msg, m=mode: self._on_session_failed(m, r, msg)
+                )
+                store[role] = runner
+
+    # ------------------------------------------------------------------
+    # Session control
+    # ------------------------------------------------------------------
+
+    @Slot(str, str, int, bool)
+    def _toggle_range(self, role: str, port: str, baud: int, viki: bool):
+        if self._mode[role] == "range":
+            self._stop_session(role, "range")
+            return
+        self._start_session(role, "range", port, baud, viki)
+
+    @Slot(str, str, int, bool)
+    def _toggle_monitor(self, role: str, port: str, baud: int, viki: bool):
+        if self._mode[role] == "monitor":
+            self._stop_session(role, "monitor")
+            return
+        self._start_session(role, "monitor", port, baud, viki)
+
+    @Slot(str)
+    def _stop_range(self, role: str):
+        self._stop_session(role, "range")
+
+    @Slot(str)
+    def _stop_monitor(self, role: str):
+        self._stop_session(role, "monitor")
+
+    def _runner_for(self, role: str, mode: str) -> UwbScriptRunner:
+        return (self._runners if mode == "range" else self._monitors)[role]
+
+    def _start_session(self, role: str, mode: str, port: str, baud: int, viki: bool):
+        if not port:
+            self.show_warning("Board", "Select a serial port first.")
+            return
+        if self._mode[role] is not None:
+            return
+
+        other = "responder" if role == "initiator" else "initiator"
+        if self._mode[other] and self._cards[other].current_port() == port:
+            self.show_error(
+                "Board", f"{port} is already used by the {ROLE_TITLE[other]}."
+            )
+            return
+
+        ok, error = self._runner_for(role, mode).start(port, baud, viki)
+        if not ok:
+            self.show_error("Board", error or "Failed to start the board session.")
+            return
+
+        self._mode[role] = mode
+        self._cards[role].set_mode(mode)
+        self._cards[role].set_status_text("Ranging" if mode == "range" else "Watching")
+
+        # If starting PnP (range) mode, disable the other board's PnP button
+        if mode == "range":
+            other_card = self._cards[other]
+            other_card.set_other_configuring(True)
+
+        suffix = " via viki" if viki else " (raw)"
+        action = "ranging started" if mode == "range" else "log opened"
+        self._show_log_view()
+        # Switch the log source first: that call clears the console, so the
+        # header line has to be appended afterwards to survive.
+        self._refresh_active_log()
+        self._append(
+            role,
+            f"=== {ROLE_TITLE[role]} {action} on {port} @ {baud}{suffix} ===",
+        )
+
+    def _stop_session(self, role: str, mode: str):
+        if self._mode[role] != mode:
+            return
+        label = "ranging" if mode == "range" else "log"
+        self._append(role, f"=== stopping {ROLE_TITLE[role]} {label} ... ===")
+        self._runner_for(role, mode).stop()
+
+    @Slot(str, str)
+    def _on_session_started(self, mode: str, role: str):
+        self._mode[role] = mode
+        self._cards[role].set_mode(mode)
+
+    @Slot(str, str, int)
+    def _on_session_stopped(self, mode: str, role: str, exit_code: int):
+        label = "ranging" if mode == "range" else "log"
+        # Append while the board is still the active source, then release it.
+        self._append(
+            role, f"=== {ROLE_TITLE[role]} {label} stopped (exit code {exit_code}) ==="
+        )
+        if mode == "range" and exit_code == 0:
+            self._append(
+                role,
+                "=== board keeps ranging - click Open to watch its log ===",
+            )
+        self._mode[role] = None
+        card = self._cards[role]
+        card.set_mode(None)
+        card.set_status_text("Idle" if exit_code == 0 else "Error")
+
+        # If PnP (range) mode stopped, re-enable the other board's PnP button
+        if mode == "range":
+            other = "responder" if role == "initiator" else "initiator"
+            other_card = self._cards[other]
+            other_card.set_other_configuring(False)
+
+        self._refresh_active_log()
+
+    @Slot(str, str, str)
+    def _on_session_failed(self, mode: str, role: str, message: str):
+        self._append(role, f"(!) {message}")
+        self._mode[role] = None
+        card = self._cards[role]
+        card.set_mode(None)
+        card.set_status_text("Error")
+
+        # If PnP (range) mode failed, re-enable the other board's PnP button
+        if mode == "range":
+            other = "responder" if role == "initiator" else "initiator"
+            other_card = self._cards[other]
+            other_card.set_other_configuring(False)
+
+        self.show_error("Board", f"{ROLE_TITLE[role]}: {message}")
+        self._refresh_active_log()
+
+    @Slot(str, str)
+    def _on_runner_line(self, role: str, text: str):
+        if role != self._primary_role():
+            return
+        self._append(role, text)
+        self._radar_panel.feed(text)
+
+    def _primary_role(self):
+        for role in ROLE_ORDER:
+            if self._mode[role]:
+                return role
+        return None
+
+    def _shutdown_runners(self):
+        for runner in (*self._runners.values(), *self._monitors.values()):
+            try:
+                runner.dispose()
+            except Exception:
+                pass
+
+    # ------------------------------------------------------------------
+    # Log helpers
+    # ------------------------------------------------------------------
+
+    def _append(self, role: str, text: str):
+        if not text or role != self._primary_role():
+            return
+        scrollbar = self._console.verticalScrollBar()
+        at_bottom = scrollbar.value() >= scrollbar.maximum() - 4
+        self._console.appendPlainText(text)
+        if self.autoscroll_check.isChecked() or at_bottom:
+            scrollbar.setValue(scrollbar.maximum())
+
+    def _refresh_active_log(self):
+        """Prefer Initiator, otherwise Responder, in the shared console.
+
+        When nothing is open the finished log stays on screen: wiping it here
+        would erase the PnP result lines the user needs to read.
+        """
+        role = self._primary_role()
+        if role == self._active_role:
+            return
+        self._active_role = role
+        if role is None:
+            return
+        self._console.clear()
+        self._radar_panel.clear()
+        self._source_label.setText(
+            f"{ROLE_TITLE[role]}  |  {self._cards[role].current_port()}"
+        )
+        self._console.appendPlainText(
+            f"=== Showing {ROLE_TITLE[role]} log ==="
+        )
+
+    def _show_log_view(self):
+        if self._plot_mode:
+            self._plot_mode = False
+            self._stack.setCurrentWidget(self._console)
+            self.view_btn.setText("Radar")
+            self._output_title.setText("Log")
+
+    def _clear_output(self):
+        if self._plot_mode:
+            self._radar_panel.clear()
+            return
+        self._console.clear()
+
+    # ------------------------------------------------------------------
+    # Header actions
+    # ------------------------------------------------------------------
 
     @Slot()
     def _refresh_ports(self):
-        """Refresh button: request an immediate scan (starts the thread if needed)."""
         if self._scanner.isRunning():
             self._scanner.request_scan()
         else:
             self._scanner.start()
 
+    @Slot()
+    def _toggle_config(self):
+        self._config_collapsed = not self._config_collapsed
+        self._config_panel.setVisible(not self._config_collapsed)
+        if self._config_collapsed:
+            self.collapse_btn.setText("\u25bc")
+            self.collapse_btn.setToolTip("Expand board configuration")
+        else:
+            self.collapse_btn.setText("\u25b2")
+            self.collapse_btn.setToolTip("Collapse board configuration")
+
+    @Slot()
+    def _toggle_view(self):
+        self._plot_mode = not self._plot_mode
+        if self._plot_mode:
+            self._stack.setCurrentWidget(self._radar_panel)
+            self.view_btn.setText("Log")
+            self._output_title.setText("Radar")
+        else:
+            self._stack.setCurrentWidget(self._console)
+            self.view_btn.setText("Radar")
+            self._output_title.setText("Log")
+
+    # ------------------------------------------------------------------
+    # Port scanning
+    # ------------------------------------------------------------------
+
     @Slot(list)
     def _on_ports_found(self, ports):
-        self._apply_ports(dict(ports))
+        ports = list(ports)
+        for card in self._cards.values():
+            card.set_ports(ports)
+        self._autoselect_ports([d for d, _ in ports])
+
+    def _autoselect_ports(self, devices):
+        if not devices:
+            return
+        ini = self._cards["initiator"]
+        res = self._cards["responder"]
+
+        if not self._mode["initiator"] and ini.current_port() not in devices:
+            ini.set_selected_port(devices[0])
+
+        used = ini.current_port()
+        if not self._mode["responder"]:
+            responder_port = res.current_port()
+            if responder_port not in devices or responder_port == used:
+                pick = next((d for d in devices if d != used), "")
+                if pick:
+                    res.set_selected_port(pick)
 
     @Slot(str)
     def _on_scan_failed(self, message: str):
         self.show_warning("Serial Port", f"Port scan failed: {message}")
-
-    def _apply_ports(self, detected: dict):
-        is_light = self._get_current_theme().lower() == "light"
-
-        # Drop rows whose device is gone and which are not open.
-        for name in list(self._rows.keys()):
-            if name in detected:
-                self._rows[name].set_detected(True, detected[name])
-                continue
-            if name in self._open_ports:
-                self._rows[name].set_detected(False)
-                continue
-            row = self._rows.pop(name)
-            self._rows_layout.removeWidget(row)
-            row.deleteLater()
-
-        # Add rows for newly detected ports.
-        for name in sorted(detected.keys(), key=self._port_sort_key):
-            if name in self._rows:
-                continue
-            baud = self._baud_prefs.get(name, DEFAULT_BAUDRATE)
-            row = SerialPortRow(name, detected[name], COMMON_BAUDRATES, baud, is_light, self)
-            row.connect_requested.connect(self._open_port)
-            row.disconnect_requested.connect(self._close_port)
-            self._rows[name] = row
-
-        self._reorder_rows()
-        self._update_empty_state()
-
-    def _reorder_rows(self):
-        for row in self._rows.values():
-            self._rows_layout.removeWidget(row)
-        for name in sorted(self._rows.keys(), key=self._port_sort_key):
-            self._rows_layout.addWidget(self._rows[name])
-
-    def _update_empty_state(self):
-        self._empty_hint.setVisible(not self._rows)
-        if self._rows:
-            self._summary.setText(
-                f"{len(self._open_ports)} connected · {len(self._rows)} detected"
-            )
-        else:
-            self._summary.setText("")
-
-    # ------------------------------------------------------------------
-    # Connection handling
-    # ------------------------------------------------------------------
-
-    def _connect_manager_signals(self):
-        self.serial_manager.port_closed.connect(self._on_port_closed)
-        self.serial_manager.connection_lost.connect(self._on_connection_lost)
-        self.serial_manager.error_occurred.connect(self._on_error_occurred)
-        self.serial_manager.data_received.connect(self._on_data_received)
-
-    @Slot(str)
-    def _open_port(self, port_name: str):
-        row = self._rows.get(port_name)
-        if row is None:
-            return
-
-        baudrate = row.baudrate()
-        self._baud_prefs[port_name] = baudrate
-        row.baud_combo.setEditText(str(baudrate))
-
-        success, port_id, error = self.serial_manager.open_port(
-            SerialConfig(port=port_name, baudrate=baudrate)
-        )
-        if not success:
-            row.set_disconnected("error")
-            self.show_error("Serial Port", error or f"Failed to open {port_name}")
-            return
-
-        self._open_ports[port_name] = port_id
-        row.set_connected(port_id)
-        self._update_empty_state()
-        self._sync_console_target()
-        self.show_success("Serial Port", f"{port_name} opened at {baudrate} baud")
-
-    @Slot(str)
-    def _close_port(self, port_name: str):
-        port_id = self._open_ports.pop(port_name, None)
-        if port_id is None:
-            return
-        self.serial_manager.close_port(port_id)
-        row = self._rows.get(port_name)
-        if row is not None:
-            row.set_disconnected("off")
-        self._update_empty_state()
-        self._sync_console_target()
-        self.show_info("Serial Port", f"{port_name} closed")
-
-    @Slot(str)
-    def _on_port_closed(self, port_id: str):
-        for name, pid in list(self._open_ports.items()):
-            if pid == port_id:
-                del self._open_ports[name]
-                row = self._rows.get(name)
-                if row is not None:
-                    row.set_disconnected("off")
-        self._update_empty_state()
-        self._sync_console_target()
-
-    @Slot(str, str)
-    def _on_connection_lost(self, port_id: str, error_msg: str):
-        # A lost connection is an abnormal close: release the handle.
-        for name, pid in list(self._open_ports.items()):
-            if pid != port_id:
-                continue
-            del self._open_ports[name]
-            self.serial_manager.close_port(port_id)
-            row = self._rows.get(name)
-            if row is not None:
-                row.set_disconnected("error")
-            self.show_error("Serial Port", f"{name}: {error_msg}")
-        self._update_empty_state()
-        self._sync_console_target()
-
-    @Slot(str, str)
-    def _on_error_occurred(self, port_id: str, error_msg: str):
-        for name, pid in self._open_ports.items():
-            if pid == port_id:
-                self.show_error("Serial Port", f"{name}: {error_msg}")
-                break
-
-    # ------------------------------------------------------------------
-    # Console
-    # ------------------------------------------------------------------
-
-    def _primary_port(self):
-        """Return ``(name, port_id)`` of the first connected port, if any."""
-        for name, port_id in self._open_ports.items():
-            return name, port_id
-        return None, None
-
-    def _sync_console_target(self):
-        """Point the console at the first connected port (or clear it)."""
-        name, port_id = self._primary_port()
-        if port_id == self._log_port_id:
-            return
-
-        self._log_port_id = port_id
-        if port_id is None:
-            self._console_title.setText("Console")
-            return
-
-        config = self.serial_manager.get_connection_info(port_id)
-        baud = config.baudrate if config else DEFAULT_BAUDRATE
-        self._console_title.setText(f"Console — {name} @ {baud}")
-        self._append_log(f"--- {name} @ {baud} 8N1 ---")
-
-    @Slot(str, bytes)
-    def _on_data_received(self, port_id: str, data: bytes):
-        if port_id != self._log_port_id or not data:
-            return
-        self._append_frame(data)
-
-    def _on_view_mode_changed(self, _checked: bool):
-        mode = "HEX" if self._hex_view.isChecked() else "TEXT"
-        self._console.appendPlainText(f"--- view mode: {mode} ---")
-
-    @staticmethod
-    def _to_hex(data: bytes) -> str:
-        return " ".join(f"{byte:02X}" for byte in data)
-
-    def _render_frame(self, data: bytes) -> str:
-        """Render one received frame without losing or merging any byte."""
-        if self._hex_view.isChecked():
-            return f"RX {len(data)}B: {self._to_hex(data)}"
-
-        try:
-            text = data.decode("utf-8")
-        except UnicodeDecodeError:
-            # Not decodable as text: bytes are the only faithful view.
-            return f"RX {len(data)}B: {self._to_hex(data)}"
-
-        # A frame made only of whitespace / line breaks would render as blank
-        # lines, so show its bytes instead of an apparently empty log entry.
-        if text.strip() == "":
-            return f"RX {len(data)}B: {self._to_hex(data)}"
-
-        # CRLF becomes one line break; lone CR/LF also break the line. Repeated
-        # newlines are preserved so nothing is silently merged, and every other
-        # control character is escaped so it stays visible.
-        out = []
-        index = 0
-        while index < len(text):
-            ch = text[index]
-            if ch == "\r":
-                out.append("\n")
-                if index + 1 < len(text) and text[index + 1] == "\n":
-                    index += 2
-                    continue
-            elif ch == "\n":
-                out.append("\n")
-            elif ch == "\t":
-                out.append("    ")
-            elif ch.isprintable():
-                out.append(ch)
-            else:
-                out.append(f"\\x{ord(ch):02X}")
-            index += 1
-        return "".join(out)
-
-    def _append_frame(self, data: bytes):
-        stamp = time.strftime("%H:%M:%S")
-        rendered = self._render_frame(data)
-        # splitlines() drops the trailing empty segment produced by a final CRLF.
-        for line in rendered.splitlines() or [""]:
-            self._console.appendPlainText(f"[{stamp}] {line}")
-
-    def _append_log(self, text: str):
-        stamp = time.strftime("%H:%M:%S")
-        self._console.appendPlainText(f"[{stamp}] {text}")
 
     # ------------------------------------------------------------------
     # Lifecycle
@@ -618,5 +884,5 @@ class SerialPage(BasePage):
 
     def hideEvent(self, event):
         super().hideEvent(event)
-        # Stop polling only — open connections must survive navigation.
+        # Stop polling only - running boards must survive navigation.
         self._scanner.stop()

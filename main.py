@@ -63,10 +63,10 @@ def main():
         user_manager = UserManager()
 
         # Initialize and show login dialog
-        login_controller = LoginController(user_manager)
-        if not login_controller.show_login_dialog():
-            logger.info("User cancelled login, exiting application")
-            sys.exit(0)
+        # login_controller = LoginController(user_manager)
+        # if not login_controller.show_login_dialog():
+        #     logger.info("User cancelled login, exiting application")
+        #     sys.exit(0)
 
         logo_path = os.path.join(os.path.dirname(__file__), "assets", "logo.ico")
         main_window = MainWindow(
@@ -75,21 +75,21 @@ def main():
             user_manager=user_manager
         )
 
-        main_window.page_manager.register_page(
-            "home", "Home", HomePage,
-            icon="icon_home.svg", tooltip="Home", order=10
-        )
+        # main_window.page_manager.register_page(
+        #     "home", "Home", HomePage,
+        #     icon="icon_home.svg", tooltip="Home", order=10
+        # )
 
         main_window.page_manager.register_page(
             "serial", "Serial", SerialPage,
             icon="icon_signal.svg", tooltip="Serial Port Management", order=20
         )
 
-        main_window.page_manager.register_page(
-            "user_management", "Users", UserManagementPage,
-            icon="icon_add_user.svg", tooltip="User Management", order=90,
-            required_role="admin"
-        )
+        # main_window.page_manager.register_page(
+        #     "user_management", "Users", UserManagementPage,
+        #     icon="icon_add_user.svg", tooltip="User Management", order=90,
+        #     required_role="admin"
+        # )
 
         logger.info("Application started successfully")
         exit_code = app.exec()

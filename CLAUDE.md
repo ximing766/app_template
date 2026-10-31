@@ -63,9 +63,8 @@ A Windows desktop application template built with Python 3.10+ and PySide6 (pure
 |--------|---------|
 | Run app | `conda run -n myenv python main.py` |
 | Install dependencies | `pip install -r requirements.txt` |
-| Build standalone exe | `.\build_lite.ps1` |
-| Build + GitHub release | `.\build_lite.ps1 -r` |
-| Release only (skip build) | `.\build_lite.ps1 -r -s` |
+| Build standalone distribution | `pwsh -File .\build_pyinstaller.ps1` |
+| Build distribution ZIP only | `pwsh -File .\build_pyinstaller.ps1 -Release` |
 
 No test suite or linter is configured.
 
@@ -140,5 +139,10 @@ break the rest of the app.
 
 ## Build Notes
 
-- Build uses Nuitka via `build_lite.ps1`. The script references a hardcoded Conda env path that must be adjusted per machine.
+- `build_pyinstaller.ps1` is the single packaging entry point: it builds the GUI exe,
+  the embedded `uwb_pyhost.exe` (Python + pyserial, so end users need no Python), and
+  copies `PnP\` beside the executables. Default run never commits, pushes, or publishes.
+- `-Release` additionally zips the distribution; it still performs no git or network action.
+- Only Perl stays external (Viki decoding). `find_perl()` probes PATH plus common
+  Strawberry/Git install locations.
 - `requirements.txt` is UTF-16 encoded — some tools may need conversion to UTF-8 to parse it correctly.

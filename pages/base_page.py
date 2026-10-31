@@ -2,6 +2,8 @@
 
 # Copyright (C) 2025  Qilang² <ximing766@gmail.com>
 
+import os
+
 from PySide6.QtCore import (
     Qt, Signal, QTimer, QSize, QEvent, QEasingCurve, QPropertyAnimation,
 )
@@ -10,6 +12,18 @@ from PySide6.QtWidgets import (
     QPushButton, QFrame, QGraphicsOpacityEffect,
 )
 from PySide6.QtGui import QFont, QColor, QIcon, QPainter, QPixmap
+
+# Tick glyph for checked checkboxes. QSS only paints it when the file exists,
+# so a stripped-down deployment still falls back to a plain filled indicator.
+_CHECK_ICON_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "assets", "images", "svg_icons", "icon_check.svg",
+).replace("\\", "/")
+_CHECK_ICON_QSS = (
+    f"image: url('{_CHECK_ICON_PATH}');"
+    if os.path.isfile(_CHECK_ICON_PATH) else ""
+)
+
 
 class SimpleIconButton(QPushButton):
     """
@@ -237,14 +251,14 @@ class BasePage(QWidget):
             "border_input": "#c3ccdf" if is_light else "#313d4b",
             "border_input_focus": "#568af2" if is_light else "#477faa",
             "bg_input_focus": "rgba(242, 238, 245, 0.99)" if is_light else "rgba(27, 32, 44, 0.99)",
-            "bg_checkbox": "#ffffff" if is_light else "#21252b",
-            "border_checkbox": "#91DDD3" if is_light else "#98a6ca",
-            "bg_checkbox_checked": "#a783cf" if is_light else "#4c6291",
-            "border_checkbox_hover": "#8CB8FF" if is_light else "#564463",
-            "bg_btn": "#ffffff" if is_light else "#3f444e",
-            "bg_btn_hover": "#f5f6f9" if is_light else "#4a505c",
-            "bg_btn_pressed": "#e2e9f7" if is_light else "#2c313c",
-            "border_btn": "#c3ccdf" if is_light else "transparent",
+            "bg_checkbox": "#ffffff" if is_light else "#202831",
+            "border_checkbox": "#617281" if is_light else "#91a3b4",
+            "bg_checkbox_checked": "#4d82df" if is_light else "#4d82df",
+            "border_checkbox_hover": "#8CB8FF" if is_light else "#65a7ff",
+            "bg_btn": "#ffffff" if is_light else "#48515e",
+            "bg_btn_hover": "#f5f6f9" if is_light else "#5a6675",
+            "bg_btn_pressed": "#e2e9f7" if is_light else "#343c47",
+            "border_btn": "#c3ccdf" if is_light else "#657383",
             "accent": "#568af2",
             "bg_scrollbar": "#e2e9f7" if is_light else "#1e2229",
             "bg_scrollbar_handle": "#b0b5c0" if is_light else "#568af2",
@@ -252,8 +266,8 @@ class BasePage(QWidget):
             "slider_groove": "#e2e9f7" if is_light else "#2c313a"
         }
         
-        # In light mode, add a subtle border to buttons for better visibility
-        btn_border_css = f"border: 1px solid {colors['border_btn']};" if is_light else "border: none;"
+        # Keep a visible edge in both themes so controls do not disappear into cards.
+        btn_border_css = f"border: 1px solid {colors['border_btn']};"
         
         base_qss = f"""
         QToolTip {{
@@ -285,7 +299,13 @@ class BasePage(QWidget):
         }}
         QCheckBox::indicator:checked {{
             background-color: {colors['bg_checkbox_checked']};
-            border-color: {colors['border_checkbox']};
+            border-color: {colors['accent']};
+            {_CHECK_ICON_QSS}
+        }}
+        QCheckBox::indicator:checked:pressed {{ background-color: {colors['bg_btn_pressed']}; }}
+        QCheckBox::indicator:disabled {{
+            background-color: {colors['bg_btn_pressed']};
+            border-color: {colors['border_input']};
         }}
 
 
