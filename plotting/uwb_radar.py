@@ -26,32 +26,102 @@ class UwbRadarWidget(QWidget):
     RADAR_RANGE_CM = 300.0    # Range shown in radar display
     MAX_JUMP_CM = 250.0
     MAX_ANGLE_JUMP = 100.0
-    SMOOTHING = 0.32
     TRAIL_SIZE = 32
+    CM_PER_FRAME = 8.0
+    MAX_INTERP_FRAMES = 30
 
     def __init__(self, is_light=False, parent=None):
         super().__init__(parent)
         self._is_light = is_light
-        self._trail = deque(maxlen=self.TRAIL_SIZE)
-        self._target = None
+        self._origin = (0.0, 0.0)
+        self._trail = deque([self._origin], maxlen=self.TRAIL_SIZE)
+        self._target = self._origin
+        self._goal_target = self._origin
+        self._last_raw_target = None
+        self._has_measurement = False
         self._last_sample_time = None
-        self._distance_cm = None
-        self._azimuth_deg = None
-        self._animation_phase = 0.0
+        self._distance_cm = 0.0
+        self._azimuth_deg = 0.0
+        self._start_distance_cm = 0.0
+        self._start_azimuth_deg = 0.0
+        self._goal_distance_cm = 0.0
+        self._goal_azimuth_deg = 0.0
+        self._animation_step = 0
+        self._animation_total = 0
+        self._start_target = self._origin
         self._timer = QTimer(self)
-        self._timer.setInterval(45)
+        self._timer.setInterval(24)
         self._timer.timeout.connect(self._advance_animation)
-        self._timer.start()
         self.setMinimumSize(280, 220)
         self.apply_theme(is_light)
 
     def _advance_animation(self):
-        # Animation removed - no ripples needed
-        self._animation_phase = (self._animation_phase + 0.035) % 1.0
-        self.update()
+        if self._animation_step < self._animation_total:
+            self._animation_step += 1
+            progress = self._animation_step / self._animation_total
+            # Smoothstep keeps the beginning and end of a move calm while the
+            # number of frames is still determined by the physical distance.
+            eased = progress * progress * (3.0 - 2.0 * progress)
+            self._target = (
+                self._start_target[0] +
+                (self._goal_target[0] - self._start_target[0]) * eased,
+                self._start_target[1] +
+                (self._goal_target[1] - self._start_target[1]) * eased,
+            )
+            self._distance_cm = (
+                self._start_distance_cm +
+                (self._goal_distance_cm - self._start_distance_cm) * eased
+            )
+            self._azimuth_deg = (
+                self._start_azimuth_deg +
+                (self._goal_azimuth_deg - self._start_azimuth_deg) * eased
+            )
+            if self._animation_step == self._animation_total:
+                self._target = self._goal_target
+                self._distance_cm = self._goal_distance_cm
+                self._azimuth_deg = self._goal_azimuth_deg
+            self._trail.append(self._target)
+            self.update()
+            if self._animation_step == self._animation_total:
+                self._timer.stop()
+
+    def _queue_target(self, raw, distance, azimuth, raw_measurement=None):
+        start = self._target
+        jump = math.hypot(raw[0] - start[0], raw[1] - start[1])
+        if raw_measurement is None:
+            raw_measurement = raw
+        if self._has_measurement and self._last_raw_target is not None:
+            raw_jump = math.hypot(
+                raw_measurement[0] - self._last_raw_target[0],
+                raw_measurement[1] - self._last_raw_target[1],
+            )
+            if raw_jump > self.MAX_JUMP_CM:
+                return False
+
+        self._start_target = start
+        self._goal_target = raw
+        self._last_raw_target = raw_measurement
+        self._start_distance_cm = self._distance_cm
+        self._start_azimuth_deg = self._azimuth_deg
+        self._goal_distance_cm = distance
+        self._goal_azimuth_deg = azimuth
+        self._animation_step = 0
+        self._animation_total = max(
+            1, min(self.MAX_INTERP_FRAMES, int(math.ceil(jump / self.CM_PER_FRAME)))
+        )
+        if not self._trail or self._trail[-1] != start:
+            self._trail.append(start)
+        self._has_measurement = True
+        self._last_sample_time = time.monotonic()
+        self._timer.start()
+        if jump == 0.0:
+            self._target = raw
+            self._distance_cm = distance
+            self._azimuth_deg = azimuth
+            self._trail.append(raw)
+        return True
 
     def feed(self, text: str):
-        now = time.monotonic()
         changed = False
         for line in text.splitlines():
             core = line.split("Avg ")[0]
@@ -65,38 +135,34 @@ class UwbRadarWidget(QWidget):
                 continue
             if not (0.0 < distance <= self.MAX_RANGE_CM and -90.0 <= azimuth <= 90.0):
                 continue
-
             angle = math.radians(azimuth)
             raw = (distance * math.sin(angle), distance * math.cos(angle))
-            if self._target is not None:
-                jump = math.hypot(raw[0] - self._target[0], raw[1] - self._target[1])
-                angle_delta = abs(azimuth - self._azimuth_deg)
-                if jump > self.MAX_JUMP_CM or angle_delta > self.MAX_ANGLE_JUMP:
-                    continue
-                factor = self.SMOOTHING
-                self._target = (
-                    self._target[0] + factor * (raw[0] - self._target[0]),
-                    self._target[1] + factor * (raw[1] - self._target[1]),
-                )
-                self._distance_cm += factor * (distance - self._distance_cm)
-                self._azimuth_deg += factor * (azimuth - self._azimuth_deg)
-            else:
-                self._target = raw
-                self._distance_cm = distance
-                self._azimuth_deg = azimuth
-            self._last_sample_time = now
-            self._trail.append(self._target)
-            changed = True
-
+            display_distance = min(distance, self.RADAR_RANGE_CM)
+            scale = display_distance / distance
+            display_target = (raw[0] * scale, raw[1] * scale)
+            if self._queue_target(display_target, distance, azimuth, raw):
+                changed = True
         if changed:
             self.update()
 
     def clear(self):
         self._trail.clear()
-        self._target = None
+        self._trail.append(self._origin)
+        self._target = self._origin
+        self._goal_target = self._origin
+        self._start_target = self._origin
+        self._last_raw_target = None
+        self._has_measurement = False
         self._last_sample_time = None
-        self._distance_cm = None
-        self._azimuth_deg = None
+        self._distance_cm = 0.0
+        self._azimuth_deg = 0.0
+        self._start_distance_cm = 0.0
+        self._start_azimuth_deg = 0.0
+        self._goal_distance_cm = 0.0
+        self._goal_azimuth_deg = 0.0
+        self._animation_step = 0
+        self._animation_total = 0
+        self._timer.stop()
         self.update()
 
     def apply_theme(self, is_light: bool):
@@ -136,20 +202,16 @@ class UwbRadarWidget(QWidget):
             gold = QColor("#f2bd52")
             origin_color = QColor("#9eb7bd")
 
-        side = max(80.0, min(self.width() - 52.0, self.height() * 1.75))
-        radius = side / 2.0
-        center = QPointF(self.width() / 2.0, 50.0)  # Moved down from 24.0 to 50.0
-        if center.y() + radius > self.height() - 12:
-            radius = max(40.0, self.height() - center.y() - 12.0)
-        pixels_per_cm = radius / self.RADAR_RANGE_CM
+        center = QPointF(self.width() / 2.0, 24.0)
+        available_width = max(0.0, self.width() - 52.0)
+        available_height = max(0.0, self.height() - center.y() - 12.0)
+        side = min(available_width, self.height() * 1.75)
+        radius = max(0.0, min(side / 2.0, available_height))
+        pixels_per_cm = radius / self.RADAR_RANGE_CM if radius else 0.0
 
-        # Ripple effect removed - no animated rings
-        painter.save()
         clip = self._polar_path(center, radius, -90, 90)
         clip.lineTo(center)
         clip.closeSubpath()
-        painter.setClipPath(clip)
-        painter.restore()
 
         painter.setPen(QPen(grid, 1, Qt.DashLine))
         for fraction in (0.25, 0.5, 0.75, 1.0):
@@ -167,6 +229,8 @@ class UwbRadarWidget(QWidget):
             painter.drawText(QPointF(center.x() + 7, center.y() + radius * fraction),
                              f"{self.RADAR_RANGE_CM * fraction:.0f} cm")
 
+        painter.save()
+        painter.setClipPath(clip)
         to_point = lambda p: QPointF(
             center.x() + p[0] * pixels_per_cm,
             center.y() + p[1] * pixels_per_cm,
@@ -192,6 +256,8 @@ class UwbRadarWidget(QWidget):
             painter.setPen(QPen(blue, 2))
             painter.setBrush(blue)
             painter.drawEllipse(target, 6, 6)
+
+        painter.restore()
 
         # Draw distance and azimuth at the top center in large bold blue text
         if self._target is not None:

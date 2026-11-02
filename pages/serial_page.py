@@ -29,8 +29,9 @@ import re
 from PySide6.QtCore import Qt, Signal, Slot
 from PySide6.QtGui import QIntValidator
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QFrame, QHBoxLayout, QLabel,
-    QPlainTextEdit, QPushButton, QStackedWidget, QVBoxLayout, QWidget,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFrame,
+    QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QStackedWidget,
+    QTextBrowser, QVBoxLayout, QWidget,
 )
 
 from pages.base_page import BasePage
@@ -382,6 +383,7 @@ class SerialPage(BasePage):
         self._plot_mode = False
         self._config_collapsed = False
         self._active_role = None
+        self._help_dialog = None
 
         super().__init__("serial", parent)
 
@@ -445,6 +447,14 @@ class SerialPage(BasePage):
         self.collapse_btn.setToolTip("Collapse / expand board configuration")
         self.collapse_btn.clicked.connect(self._toggle_config)
         layout.addWidget(self.collapse_btn)
+
+        self.help_btn = QPushButton("Help")
+        self.help_btn.setFixedWidth(70)
+        self.help_btn.setMinimumHeight(32)
+        self.help_btn.setCursor(Qt.PointingHandCursor)
+        self.help_btn.setToolTip("Open the UWB ranging quick guide")
+        self.help_btn.clicked.connect(self._show_help)
+        layout.addWidget(self.help_btn)
 
         self.view_btn = QPushButton("Radar")
         self.view_btn.setFixedWidth(76)
@@ -592,6 +602,72 @@ class SerialPage(BasePage):
             card.apply_theme(is_light)
         if hasattr(self, "_radar_panel"):
             self._radar_panel.apply_theme(is_light)
+        if self._help_dialog is not None:
+            self._style_help_dialog(is_light)
+
+    def _style_help_dialog(self, is_light=None):
+        if self._help_dialog is None:
+            return
+        if is_light is None:
+            is_light = self._get_current_theme().lower() == "light"
+        if is_light:
+            bg, text, muted, border = "#f7f8fa", "#2c3e50", "#5f6b76", "#d5dbe2"
+        else:
+            bg, text, muted, border = "#282c34", "#e8ecf0", "#aeb8c2", "#454c56"
+        self._help_dialog.setFont(self.font())
+        self._help_dialog.setStyleSheet(
+            f"QDialog {{ background-color: {bg}; color: {text}; }}"
+            f"QTextBrowser {{ background-color: {bg}; color: {text}; "
+            f"border: 1px solid {border}; border-radius: 5px; padding: 8px; }}"
+            f"QDialogButtonBox QPushButton {{ color: {text}; border: 1px solid {border}; "
+            "border-radius: 4px; padding: 5px 16px; }"
+            f"QDialogButtonBox QPushButton:hover {{ background: {border}; }}"
+            f"QLabel {{ color: {muted}; }}"
+        )
+
+    def _show_help(self):
+        if self._help_dialog is not None:
+            self._help_dialog.show()
+            self._help_dialog.raise_()
+            self._help_dialog.activateWindow()
+            return
+
+        dialog = QDialog(self.window())
+        dialog.setWindowTitle("UWB Ranging Help")
+        dialog.setAttribute(Qt.WA_DeleteOnClose)
+        dialog.setMinimumSize(460, 340)
+        dialog.resize(520, 420)
+        layout = QVBoxLayout(dialog)
+        layout.setContentsMargins(14, 14, 14, 10)
+        layout.setSpacing(10)
+
+        browser = QTextBrowser(dialog)
+        browser.setOpenExternalLinks(False)
+        browser.setHtml(
+            "<h3>UWB Ranging Quick Guide</h3>"
+            "<p><b>1. Select a port</b><br>Choose the board COM port and baud rate. "
+            "Keep the two boards on different ports.</p>"
+            "<p><b>2. PnP</b><br>Configures the board and starts ranging. The console "
+            "closes automatically after setup; the board keeps ranging.</p>"
+            "<p><b>3. Open</b><br>Only listens to the selected port and displays incoming "
+            "log data. It sends no UCI command.</p>"
+            "<p><b>4. Log and Radar</b><br>Use <b>Radar</b> to view distance/azimuth. "
+            "<b>Clear</b> resets the log or radar. <b>Auto-scroll</b> follows new log lines.</p>"
+            "<p><b>Other</b><br>Enable <b>Viki</b> only when decoded UCI output is needed. "
+            "Use the arrow button to collapse the board controls.</p>"
+        )
+        layout.addWidget(browser, 1)
+        buttons = QDialogButtonBox(QDialogButtonBox.Close, parent=dialog)
+        buttons.rejected.connect(dialog.close)
+        layout.addWidget(buttons)
+        self._help_dialog = dialog
+        dialog.destroyed.connect(
+            lambda _object=None: setattr(self, "_help_dialog", None)
+        )
+        self._style_help_dialog()
+        dialog.show()
+        dialog.raise_()
+        dialog.activateWindow()
 
     # ------------------------------------------------------------------
     # Runners
