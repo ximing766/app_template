@@ -119,9 +119,10 @@ Endpoint/field mapping still needs aligning with the real API.
 
 ### Plotting
 
-`plotting/` wraps pyqtgraph in `LivePlotWidget` (theme-aware, ring-buffered curves,
-transparent background). pyqtgraph is imported lazily so a missing dependency does not
-break the rest of the app.
+`plotting/` uses matplotlib's QtAgg backend for `LivePlotWidget` and the PDoA view
+(theme-aware, ring-buffered curves, transparent background). matplotlib is imported
+lazily so a missing dependency does not break the rest of the app. The UWB radar stays
+on QPainter because it is a single animated polar scene.
 
 ### Icons
 

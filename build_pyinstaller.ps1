@@ -173,7 +173,7 @@ try {
     )
 
     $excludes = @(
-        'tkinter', '_tkinter', 'matplotlib', 'matplotlib.backends',
+        'tkinter', '_tkinter',
         'scipy', 'pandas', 'PIL', 'IPython', 'jupyter', 'notebook',
         'pytest', 'zmq', 'tornado', 'jinja2', 'h5py', 'numpy.f2py',
         'PyQt5', 'PyQt6', 'PySide2',
@@ -198,7 +198,8 @@ try {
         '--workpath', (Join-Path $Root 'build')
         '--specpath', (Join-Path $Root 'build')
         '--log-level', 'WARN'
-        '--hidden-import', 'pyqtgraph'
+        '--hidden-import', 'matplotlib.backends.backend_qtagg'
+        '--collect-data', 'matplotlib'
     )
     if ($Mode -eq 'onefile') { $pyiArgs += '--onefile' } else { $pyiArgs += '--onedir' }
     if (-not $Upx) { $pyiArgs += '--noupx' }

@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """Low-latency UWB lower-half radar view.
 
-The widget intentionally uses Qt's own QPainter rather than pyqtgraph: the view
-is a single polar scene with a small amount of animation, so immediate-mode
+The widget intentionally uses Qt's own QPainter rather than a chart library: the
+view is a single polar scene with a small amount of animation, so immediate-mode
 painting keeps the dependency and update path small.
 """
 
@@ -25,7 +25,6 @@ class UwbRadarWidget(QWidget):
     MAX_RANGE_CM = 500.0      # Maximum display range (clipped at 300 in radar)
     RADAR_RANGE_CM = 300.0    # Range shown in radar display
     MAX_JUMP_CM = 250.0
-    MAX_ANGLE_JUMP = 100.0
     TRAIL_SIZE = 32
     CM_PER_FRAME = 8.0
     MAX_INTERP_FRAMES = 30
@@ -49,11 +48,22 @@ class UwbRadarWidget(QWidget):
         self._animation_step = 0
         self._animation_total = 0
         self._start_target = self._origin
+        self._pulse_phase = 0.0
         self._timer = QTimer(self)
         self._timer.setInterval(24)
         self._timer.timeout.connect(self._advance_animation)
+        # The halo keeps breathing even while the target is standing still.
+        self._pulse_timer = QTimer(self)
+        self._pulse_timer.setInterval(50)
+        self._pulse_timer.timeout.connect(self._advance_pulse)
+        self._pulse_timer.start()
         self.setMinimumSize(280, 220)
         self.apply_theme(is_light)
+
+    def _advance_pulse(self):
+        self._pulse_phase = (self._pulse_phase + 0.09) % 1.0
+        if self.isVisible():
+            self.update()
 
     def _advance_animation(self):
         if self._animation_step < self._animation_total:
@@ -202,7 +212,7 @@ class UwbRadarWidget(QWidget):
             gold = QColor("#f2bd52")
             origin_color = QColor("#9eb7bd")
 
-        center = QPointF(self.width() / 2.0, 24.0)
+        center = QPointF(self.width() / 2.0, 36.0)
         available_width = max(0.0, self.width() - 52.0)
         available_height = max(0.0, self.height() - center.y() - 12.0)
         side = min(available_width, self.height() * 1.75)
@@ -235,29 +245,47 @@ class UwbRadarWidget(QWidget):
             center.x() + p[0] * pixels_per_cm,
             center.y() + p[1] * pixels_per_cm,
         )
+        target = to_point(self._target)
+        target_radius = math.hypot(*self._target)
         if len(self._trail) > 1:
             points = list(self._trail)
             for index, (first, second) in enumerate(zip(points, points[1:])):
+                # Never paint a history segment that reaches past the live dot.
+                if (math.hypot(*first) > target_radius + 0.5 or
+                        math.hypot(*second) > target_radius + 0.5):
+                    continue
                 alpha = int(25 + 135 * (index + 1) / len(points))
                 painter.setPen(QPen(QColor(line.red(), line.green(), line.blue(), alpha), 2))
                 painter.drawLine(to_point(first), to_point(second))
 
-        painter.setPen(QPen(origin_color, 2))
-        painter.setBrush(origin_color)
-        painter.drawEllipse(center, 5, 5)
-        # Origin label removed to avoid overlap
+        # Origin marker stays visible underneath the initial target.
+        painter.setPen(QPen(origin_color, 1.5))
+        painter.setBrush(Qt.NoBrush)
+        painter.drawEllipse(center, 8, 8)
 
-        if self._target is not None:
-            target = to_point(self._target)
-            painter.setPen(QPen(line, 2))
-            painter.drawLine(center, target)
-
-            # Static target point without animated halo
-            painter.setPen(QPen(blue, 2))
-            painter.setBrush(blue)
-            painter.drawEllipse(target, 6, 6)
-
+        # Radial line and dot share the exact same end point.
+        painter.setPen(QPen(line, 2))
+        painter.drawLine(center, target)
         painter.restore()
+
+        # The halo is painted outside the polar clip so it stays a full ring,
+        # including when the target is sitting on the origin.
+        pulse = 9.0 + 4.0 * (0.5 + 0.5 * math.sin(self._pulse_phase * math.tau))
+        halo = QColor(gold)
+        halo.setAlpha(190)
+        painter.setBrush(Qt.NoBrush)
+        painter.setPen(QPen(halo, 2.0))
+        painter.drawEllipse(target, pulse, pulse)
+        halo.setAlpha(110)
+        painter.setPen(QPen(halo, 1.5))
+        painter.drawEllipse(target, pulse + 5, pulse + 5)
+
+        painter.setPen(QPen(blue, 1.2))
+        painter.setBrush(blue)
+        painter.drawEllipse(target, 6, 6)
+        painter.setPen(Qt.NoPen)
+        painter.setBrush(QColor("#ffffff"))
+        painter.drawEllipse(target, 2, 2)
 
         # Draw distance and azimuth at the top center in large bold blue text
         if self._target is not None:

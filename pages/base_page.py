@@ -23,6 +23,14 @@ _CHECK_ICON_QSS = (
     f"image: url('{_CHECK_ICON_PATH}');"
     if os.path.isfile(_CHECK_ICON_PATH) else ""
 )
+_CHEVRON_ICON_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "assets", "images", "svg_icons", "icon_chevron_down.svg",
+).replace("\\", "/")
+_CHEVRON_ICON_QSS = (
+    f"image: url('{_CHEVRON_ICON_PATH}');"
+    if os.path.isfile(_CHEVRON_ICON_PATH) else ""
+)
 
 
 class SimpleIconButton(QPushButton):
@@ -319,9 +327,29 @@ class BasePage(QWidget):
         QPushButton:hover {{ background-color: {colors['bg_btn_hover']}; }}
         QPushButton:pressed {{ background-color: {colors['bg_btn_pressed']}; }}
 
-        QComboBox {{ background-color: {colors['bg_btn']}; border-radius: 5px; border: none; padding-left: 20px; }}
-        QComboBox::drop-down {{ border: none; }}
-        QComboBox QAbstractItemView {{ background-color: {colors['bg_btn']}; color: {colors['text']}; selection-background-color: {colors['accent']}; }}
+        QComboBox {{
+            background-color: {colors['bg_btn']};
+            border-radius: 5px;
+            border: none;
+            padding-left: 12px;
+            padding-right: 24px;
+        }}
+        QComboBox:hover {{ background-color: {colors['bg_btn_hover']}; }}
+        QComboBox::drop-down {{
+            border: none;
+            width: 24px;
+            subcontrol-origin: padding;
+            subcontrol-position: center right;
+        }}
+        QComboBox::down-arrow {{ {_CHEVRON_ICON_QSS} width: 10px; height: 6px; }}
+        QComboBox QAbstractItemView {{
+            background-color: {colors['bg_btn']};
+            color: {colors['text']};
+            border: 1px solid {colors['border_input']};
+            selection-background-color: {colors['accent']};
+            selection-color: #ffffff;
+            outline: none;
+        }}
         
         QSplitter::handle {{
             background-color: {colors['splitter']};

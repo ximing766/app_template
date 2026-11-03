@@ -461,6 +461,7 @@ class SerialPage(BasePage):
         self.view_selector.setFixedWidth(100)
         self.view_selector.setMinimumHeight(32)
         self.view_selector.setCursor(Qt.PointingHandCursor)
+        self.view_selector.setToolTip("Switch between Log, Radar and PDoA views")
         self.view_selector.addItems(["Log", "Radar", "PDoA"])
         self.view_selector.currentIndexChanged.connect(self._on_view_changed)
         layout.addWidget(self.view_selector)
@@ -661,10 +662,12 @@ class SerialPage(BasePage):
             "closes automatically after setup; the board keeps ranging.</p>"
             "<p><b>3. Open</b><br>Only listens to the selected port and displays incoming "
             "log data. It sends no UCI command.</p>"
-            "<p><b>4. Log and Radar</b><br>Use <b>Radar</b> to view distance/azimuth. "
-            "<b>Clear</b> resets the log or radar. <b>Auto-scroll</b> follows new log lines.</p>"
-            "<p><b>Other</b><br>Enable <b>Viki</b> only when decoded UCI output is needed. "
-            "Use the arrow button to collapse the board controls.</p>"
+            "<p><b>4. View selector</b><br>Choose <b>Log</b>, <b>Radar</b> or <b>PDoA</b>. "
+            "The radar shows a live target at the origin until the first sample arrives. "
+            "PDoA uses the Antenna ID Debug lines from the Viki-decoded log.</p>"
+            "<p><b>5. Controls</b><br><b>Clear</b> resets the active view and "
+            "<b>Auto-scroll</b> follows new log lines. Enable <b>Viki</b> when decoded "
+            "UCI output is needed. Use the arrow button to collapse the board controls.</p>"
         )
         layout.addWidget(browser, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.Close, parent=dialog)
@@ -901,6 +904,15 @@ class SerialPage(BasePage):
         else:
             self.collapse_btn.setText("\u25b2")
             self.collapse_btn.setToolTip("Collapse board configuration")
+
+    def _show_log_view(self):
+        """Return to the log view when a board session starts."""
+        if self.view_selector.currentIndex() == 0:
+            self._view_mode = "log"
+            self._stack.setCurrentWidget(self._console)
+            self._output_title.setText("Log")
+        else:
+            self.view_selector.setCurrentIndex(0)
 
     @Slot(int)
     def _on_view_changed(self, index: int):
