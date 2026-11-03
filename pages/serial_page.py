@@ -380,7 +380,7 @@ class SerialPage(BasePage):
         self._runners = {}      # PnP: configure + start ranging, then exit by itself
         self._monitors = {}     # Open: passive serial log only
         self._mode = {role: None for role in ROLE_ORDER}
-        self._plot_mode = False
+        self._view_mode = "log"  # "log", "radar", or "pdoa"
         self._config_collapsed = False
         self._active_role = None
         self._help_dialog = None
@@ -456,13 +456,14 @@ class SerialPage(BasePage):
         self.help_btn.clicked.connect(self._show_help)
         layout.addWidget(self.help_btn)
 
-        self.view_btn = QPushButton("Radar")
-        self.view_btn.setFixedWidth(76)
-        self.view_btn.setMinimumHeight(32)
-        self.view_btn.setCursor(Qt.PointingHandCursor)
-        self.view_btn.setToolTip("Switch between log and plot view")
-        self.view_btn.clicked.connect(self._toggle_view)
-        layout.addWidget(self.view_btn)
+        # View mode selector dropdown
+        self.view_selector = QComboBox()
+        self.view_selector.setFixedWidth(100)
+        self.view_selector.setMinimumHeight(32)
+        self.view_selector.setCursor(Qt.PointingHandCursor)
+        self.view_selector.addItems(["Log", "Radar", "PDoA"])
+        self.view_selector.currentIndexChanged.connect(self._on_view_changed)
+        layout.addWidget(self.view_selector)
 
         return header
 
@@ -537,8 +538,15 @@ class SerialPage(BasePage):
             self._get_current_theme().lower() == "light", card
         )
 
+        # Import PDoA plot
+        from plotting.pdoa_plot import PDoAPlotPanel
+        self._pdoa_panel = PDoAPlotPanel(
+            self._get_current_theme().lower() == "light", card
+        )
+
         self._stack.addWidget(self._console)
         self._stack.addWidget(self._radar_panel)
+        self._stack.addWidget(self._pdoa_panel)
         self._stack.setCurrentWidget(self._console)
         layout.addWidget(self._stack, 1)
 
@@ -602,6 +610,8 @@ class SerialPage(BasePage):
             card.apply_theme(is_light)
         if hasattr(self, "_radar_panel"):
             self._radar_panel.apply_theme(is_light)
+        if hasattr(self, "_pdoa_panel"):
+            self._pdoa_panel.apply_theme(is_light)
         if self._help_dialog is not None:
             self._style_help_dialog(is_light)
 
@@ -820,6 +830,7 @@ class SerialPage(BasePage):
             return
         self._append(role, text)
         self._radar_panel.feed(text)
+        self._pdoa_panel.feed(text)
 
     def _primary_role(self):
         for role in ROLE_ORDER:
@@ -861,25 +872,13 @@ class SerialPage(BasePage):
             return
         self._console.clear()
         self._radar_panel.clear()
+        self._pdoa_panel.clear()
         self._source_label.setText(
             f"{ROLE_TITLE[role]}  |  {self._cards[role].current_port()}"
         )
         self._console.appendPlainText(
             f"=== Showing {ROLE_TITLE[role]} log ==="
         )
-
-    def _show_log_view(self):
-        if self._plot_mode:
-            self._plot_mode = False
-            self._stack.setCurrentWidget(self._console)
-            self.view_btn.setText("Radar")
-            self._output_title.setText("Log")
-
-    def _clear_output(self):
-        if self._plot_mode:
-            self._radar_panel.clear()
-            return
-        self._console.clear()
 
     # ------------------------------------------------------------------
     # Header actions
@@ -903,17 +902,30 @@ class SerialPage(BasePage):
             self.collapse_btn.setText("\u25b2")
             self.collapse_btn.setToolTip("Collapse board configuration")
 
-    @Slot()
-    def _toggle_view(self):
-        self._plot_mode = not self._plot_mode
-        if self._plot_mode:
-            self._stack.setCurrentWidget(self._radar_panel)
-            self.view_btn.setText("Log")
-            self._output_title.setText("Radar")
-        else:
+    @Slot(int)
+    def _on_view_changed(self, index: int):
+        """Handle view mode selection from dropdown."""
+        if index == 0:  # Log
+            self._view_mode = "log"
             self._stack.setCurrentWidget(self._console)
-            self.view_btn.setText("Radar")
             self._output_title.setText("Log")
+        elif index == 1:  # Radar
+            self._view_mode = "radar"
+            self._stack.setCurrentWidget(self._radar_panel)
+            self._output_title.setText("Radar")
+        elif index == 2:  # PDoA
+            self._view_mode = "pdoa"
+            self._stack.setCurrentWidget(self._pdoa_panel)
+            self._output_title.setText("PDoA Plot")
+
+    def _clear_output(self):
+        """Clear current view."""
+        if self._view_mode == "radar":
+            self._radar_panel.clear()
+        elif self._view_mode == "pdoa":
+            self._pdoa_panel.clear()
+        else:
+            self._console.clear()
 
     # ------------------------------------------------------------------
     # Port scanning
