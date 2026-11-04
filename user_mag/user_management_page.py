@@ -1,4 +1,4 @@
-﻿# -*- coding: utf-8 -*-
+# -*- coding: utf-8 -*-
 # Copyright (C) 2025  Qilang² <ximing766@gmail.com>
 from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                             QTableWidget, QTableWidgetItem, QPushButton,
@@ -6,7 +6,7 @@ from PySide6.QtWidgets import (QWidget, QVBoxLayout, QHBoxLayout, QLabel,
                             QFormLayout, QDialogButtonBox, QHeaderView,
                             QFrame, QSpacerItem, QSizePolicy, QGroupBox)
 from PySide6.QtCore import Qt, Signal, QTimer
-from PySide6.QtGui import QFont, QIcon, QColor
+from PySide6.QtGui import QIcon
 from typing import Dict, Any, List, Optional
 from pages import BasePage
 from core.icons import icon_path, render_svg
@@ -314,7 +314,7 @@ class UserManagementPage(BasePage):
         self.apply_table_styling(self.users_table)
         header = self.users_table.horizontalHeader()
         header.setHighlightSections(False)
-        header.setFont(QFont('Consolas', 13, QFont.Weight.DemiBold))
+        header.setFont(self.font())
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.ResizeToContents)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Stretch)
@@ -325,7 +325,7 @@ class UserManagementPage(BasePage):
         self.layout.addWidget(self.users_table)
 
         self.status_label = QLabel("就绪")
-        self.status_label.setStyleSheet("font-size: 11px; padding: 4px 0;")
+        self.status_label.setStyleSheet("padding: 4px 0;")
         self.layout.addWidget(self.status_label)
 
         # Apply theme to toolbar buttons
@@ -386,13 +386,9 @@ class UserManagementPage(BasePage):
             self.users_table.setItem(row, 1, QTableWidgetItem(user['username']))
             self.users_table.setItem(row, 2, QTableWidgetItem(user.get('email', '')))
             role_item = QTableWidgetItem(user['role'])
-            if user['role'] == 'admin':
-                role_item.setBackground(QColor(173, 216, 230))
             self.users_table.setItem(row, 3, role_item)
             status_text = "启用" if user['is_active'] else "禁用"
             status_item = QTableWidgetItem(status_text)
-            if not user['is_active']:
-                status_item.setBackground(Qt.GlobalColor.lightGray)
             self.users_table.setItem(row, 4, status_item)
             self.create_action_buttons(row, user)
 
@@ -402,6 +398,7 @@ class UserManagementPage(BasePage):
         actions_layout.setContentsMargins(8, 4, 8, 4)
         actions_layout.setSpacing(8)
 
+        family, size = self._font_settings()
         btn_style = """
             QPushButton {{
                 background-color: {bg};
@@ -409,18 +406,23 @@ class UserManagementPage(BasePage):
                 border: none;
                 border-radius: 4px;
                 padding: 6px 16px;
-                font-size: 13px;
                 font-weight: bold;
+                font-family: "{family}";
+                font-size: {size}pt;
+                outline: none;
             }}
             QPushButton:hover {{
                 background-color: {hover};
             }}
+            QPushButton:focus {{ outline: none; }}
         """
 
         edit_btn = QPushButton("编辑")
         edit_btn.setFixedHeight(28)
         edit_btn.setMinimumWidth(60)
-        edit_btn.setStyleSheet(btn_style.format(bg="#4a9eff", fg="white", hover="#3a8eef"))
+        edit_btn.setStyleSheet(btn_style.format(
+            bg="#3678cc", fg="white", hover="#2d69b5", family=family, size=size
+        ))
         edit_btn.clicked.connect(lambda: self.edit_user(user))
 
         actions_layout.addWidget(edit_btn)
@@ -429,7 +431,9 @@ class UserManagementPage(BasePage):
             delete_btn = QPushButton("删除")
             delete_btn.setFixedHeight(28)
             delete_btn.setMinimumWidth(60)
-            delete_btn.setStyleSheet(btn_style.format(bg="#e85d5d", fg="white", hover="#d04a4a"))
+            delete_btn.setStyleSheet(btn_style.format(
+                bg="#c94048", fg="white", hover="#b3333a", family=family, size=size
+            ))
             delete_btn.clicked.connect(lambda: self.delete_user(user))
             actions_layout.addWidget(delete_btn)
 

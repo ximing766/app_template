@@ -534,6 +534,8 @@ class MainWindow(QMainWindow):
                 page_instance = page_info.create_instance(self)
                 self._pages_stack.addWidget(page_instance)
                 self.pages[page_id] = page_instance
+                if self.config_manager and hasattr(page_instance, 'apply_global_font'):
+                    page_instance.apply_global_font()
 
         if page_id in self.pages:
             self._pages_stack.setCurrentWidget(self.pages[page_id])
@@ -642,6 +644,8 @@ class MainWindow(QMainWindow):
                 page_instance.apply_global_font()
             else:
                 page_instance.setFont(font)
+                for child in page_instance.findChildren(QWidget):
+                    child.setFont(font)
 
     # ------------------------------------------------------------------
     # Resize grips (frameless window edge resizing)
