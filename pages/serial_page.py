@@ -29,9 +29,10 @@ import re
 from PySide6.QtCore import Qt, Signal, Slot
 from PySide6.QtGui import QIntValidator
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFrame,
-    QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QStackedWidget,
-    QTextBrowser, QVBoxLayout, QWidget,
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
+    QDialogButtonBox, QFrame, QHBoxLayout, QLabel, QPlainTextEdit,
+    QPushButton, QRadioButton, QStackedWidget, QTextBrowser, QVBoxLayout,
+    QWidget,
 )
 
 from pages.base_page import BasePage
@@ -44,6 +45,9 @@ REFRESH_INTERVAL_MS = 2000
 MAX_LOG_BLOCKS = 5000
 
 ROLE_ORDER = ("initiator", "responder")
+
+# View selector order; the index is what QButtonGroup reports back.
+VIEW_MODES = (("log", "Log"), ("radar", "Radar"), ("pdoa", "PDoA"))
 ROLE_TITLE = {"initiator": "Initiator", "responder": "Responder"}
 ROLE_DESC = {
     "initiator": "Initiator",
@@ -456,15 +460,27 @@ class SerialPage(BasePage):
         self.help_btn.clicked.connect(self._show_help)
         layout.addWidget(self.help_btn)
 
-        # View mode selector dropdown
-        self.view_selector = QComboBox()
-        self.view_selector.setFixedWidth(100)
-        self.view_selector.setMinimumHeight(32)
-        self.view_selector.setCursor(Qt.PointingHandCursor)
-        self.view_selector.setToolTip("Switch between Log, Radar and PDoA views")
-        self.view_selector.addItems(["Log", "Radar", "PDoA"])
-        self.view_selector.currentIndexChanged.connect(self._on_view_changed)
-        layout.addWidget(self.view_selector)
+        # View mode selector: three radio buttons acting as a segmented control
+        self.view_group = QButtonGroup(self)
+        self.view_group.setExclusive(True)
+        self.view_buttons = {}
+        view_box = QWidget()
+        view_layout = QHBoxLayout(view_box)
+        view_layout.setContentsMargins(0, 0, 0, 0)
+        view_layout.setSpacing(2)
+        for index, (key, label) in enumerate(VIEW_MODES):
+            button = QRadioButton(label)
+            button.setObjectName("view_radio")
+            button.setCursor(Qt.PointingHandCursor)
+            button.setMinimumHeight(32)
+            button.setToolTip(f"Show the {label} view")
+            button.setProperty("viewKey", key)
+            self.view_group.addButton(button, index)
+            view_layout.addWidget(button)
+            self.view_buttons[key] = button
+        self.view_buttons["log"].setChecked(True)
+        self.view_group.idClicked.connect(self._on_view_changed)
+        layout.addWidget(view_box)
 
         return header
 
@@ -493,7 +509,7 @@ class SerialPage(BasePage):
         card.setObjectName("output_card")
         self._output_card = card
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(12, 10, 12, 12)
+        layout.setContentsMargins(10, 8, 10, 8)
         layout.setSpacing(8)
 
         toolbar = QHBoxLayout()
@@ -599,6 +615,36 @@ class SerialPage(BasePage):
                 color: {'#87919d' if not is_light else '#9aa3ad'};
                 background-color: {'#303740' if not is_light else '#eceff2'};
             }}
+            /* View selector: plain radio buttons, only the indicator is drawn -
+               no button frame, the ring carries the state. */
+            QRadioButton#view_radio {{
+                background: transparent;
+                border: none;
+                color: {colors['muted']};
+                padding: 2px 6px;
+                font-size: 12px;
+            }}
+            QRadioButton#view_radio:hover {{
+                color: {colors['text']};
+            }}
+            QRadioButton#view_radio:checked {{
+                color: {colors['text']};
+                font-weight: 600;
+            }}
+            QRadioButton#view_radio::indicator {{
+                width: 12px;
+                height: 12px;
+                border-radius: 7px;
+                border: 2px solid {'#9aa3b0' if not is_light else '#b6bfc8'};
+                background: transparent;
+            }}
+            QRadioButton#view_radio::indicator:hover {{
+                border: 2px solid {'#c2ccd6' if not is_light else '#8e99a4'};
+            }}
+            QRadioButton#view_radio::indicator:checked {{
+                border: 2px solid {'#3f7fd6' if not is_light else '#368cff'};
+                background: {'#3f7fd6' if not is_light else '#368cff'};
+            }}
         """)
         if hasattr(self, "_console"):
             self._console.setStyleSheet(
@@ -664,7 +710,8 @@ class SerialPage(BasePage):
             "log data. It sends no UCI command.</p>"
             "<p><b>4. View selector</b><br>Choose <b>Log</b>, <b>Radar</b> or <b>PDoA</b>. "
             "The radar shows a live target at the origin until the first sample arrives. "
-            "PDoA uses the Antenna ID Debug lines from the Viki-decoded log.</p>"
+            "Radar and PDoA compute the bearing from the RX pair 1 PDoA of the "
+            "Viki-decoded log, because the module has no built-in PDoA to angle table.</p>"
             "<p><b>5. Controls</b><br><b>Clear</b> resets the active view and "
             "<b>Auto-scroll</b> follows new log lines. Enable <b>Viki</b> when decoded "
             "UCI output is needed. Use the arrow button to collapse the board controls.</p>"
@@ -907,28 +954,29 @@ class SerialPage(BasePage):
 
     def _show_log_view(self):
         """Return to the log view when a board session starts."""
-        if self.view_selector.currentIndex() == 0:
-            self._view_mode = "log"
+        if self._view_mode != "log":
+            self.view_buttons["log"].setChecked(True)
+            self._on_view_changed(0)
+        else:
             self._stack.setCurrentWidget(self._console)
             self._output_title.setText("Log")
-        else:
-            self.view_selector.setCurrentIndex(0)
 
     @Slot(int)
     def _on_view_changed(self, index: int):
-        """Handle view mode selection from dropdown."""
-        if index == 0:  # Log
-            self._view_mode = "log"
-            self._stack.setCurrentWidget(self._console)
-            self._output_title.setText("Log")
-        elif index == 1:  # Radar
-            self._view_mode = "radar"
+        """Handle view mode selection from the radio buttons."""
+        if index < 0 or index >= len(VIEW_MODES):
+            return
+        key = VIEW_MODES[index][0]
+        self._view_mode = key
+        if key == "radar":
             self._stack.setCurrentWidget(self._radar_panel)
             self._output_title.setText("Radar")
-        elif index == 2:  # PDoA
-            self._view_mode = "pdoa"
+        elif key == "pdoa":
             self._stack.setCurrentWidget(self._pdoa_panel)
             self._output_title.setText("PDoA Plot")
+        else:
+            self._stack.setCurrentWidget(self._console)
+            self._output_title.setText("Log")
 
     def _clear_output(self):
         """Clear current view."""

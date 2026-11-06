@@ -7,31 +7,43 @@ painting keeps the dependency and update path small.
 """
 
 import math
-import re
 import time
 from collections import deque
 
 from PySide6.QtCore import QPointF, QTimer, Qt
-from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen
+from PySide6.QtGui import (
+    QBrush, QColor, QPainter, QPainterPath, QPen, QRadialGradient,
+)
 from PySide6.QtWidgets import QVBoxLayout, QWidget
+
+from plotting.aoa_from_pdoa import PdoaAngleFilter, UwbAoAFrameParser
 
 
 class UwbRadarWidget(QWidget):
-    """Draw a smoothed target in a -90°..90° lower-half polar display."""
+    """Draw a smoothed target in a -90deg..90deg lower-half polar display.
 
-    _SAMPLE_RE = re.compile(
-        r"Dist:\s*(-?\d+(?:\.\d+)?).*?Azimuth:\s*(-?\d+(?:\.\d+)?)"
-    )
+    The bearing comes from the host-side PDoA conversion (see
+    :mod:`plotting.aoa_from_pdoa`), not from the device ``Azimuth`` field:
+    that field is a fixed sentinel because the module has no PDoA->angle table.
+    """
+
     MAX_RANGE_CM = 500.0      # Maximum display range (clipped at 300 in radar)
     RADAR_RANGE_CM = 300.0    # Range shown in radar display
     MAX_JUMP_CM = 250.0
     TRAIL_SIZE = 32
     CM_PER_FRAME = 8.0
     MAX_INTERP_FRAMES = 30
+    MIN_RANGE_CM = 5.0
+    PULSE_TICK_MS = 50
+    PULSE_PHASE_STEP = 0.010     # 50 ms tick -> one ring every ~5 s
+    PULSE_RINGS = 3              # overlapping waves for a continuous look
 
     def __init__(self, is_light=False, parent=None):
         super().__init__(parent)
         self._is_light = is_light
+        self._parser = UwbAoAFrameParser()
+        self._angle_filter = PdoaAngleFilter()
+        self._is_nlos = False
         self._origin = (0.0, 0.0)
         self._trail = deque([self._origin], maxlen=self.TRAIL_SIZE)
         self._target = self._origin
@@ -49,12 +61,13 @@ class UwbRadarWidget(QWidget):
         self._animation_total = 0
         self._start_target = self._origin
         self._pulse_phase = 0.0
+        self._ring_phase = 0.0       # expanding wavefront, decorative only
         self._timer = QTimer(self)
         self._timer.setInterval(24)
         self._timer.timeout.connect(self._advance_animation)
         # The halo keeps breathing even while the target is standing still.
         self._pulse_timer = QTimer(self)
-        self._pulse_timer.setInterval(50)
+        self._pulse_timer.setInterval(self.PULSE_TICK_MS)
         self._pulse_timer.timeout.connect(self._advance_pulse)
         self._pulse_timer.start()
         self.setMinimumSize(280, 220)
@@ -62,6 +75,9 @@ class UwbRadarWidget(QWidget):
 
     def _advance_pulse(self):
         self._pulse_phase = (self._pulse_phase + 0.09) % 1.0
+        # The wavefront keeps expanding whether or not a target is present, so
+        # the view reads as "radar running" even before the first sample.
+        self._ring_phase = (self._ring_phase + self.PULSE_PHASE_STEP) % 1.0
         if self.isVisible():
             self.update()
 
@@ -133,29 +149,27 @@ class UwbRadarWidget(QWidget):
 
     def feed(self, text: str):
         changed = False
-        for line in text.splitlines():
-            core = line.split("Avg ")[0]
-            core = re.split(r"Destination|Dest ", core)[0]
-            match = self._SAMPLE_RE.search(core)
-            if not match:
+        for distance, is_nlos, pdoa in self._parser.feed(text):
+            angle_deg = self._angle_filter.update(pdoa, is_nlos)
+            if angle_deg is None:
                 continue
-            distance = float(match.group(1))
-            azimuth = float(match.group(2))
-            if not math.isfinite(distance) or not math.isfinite(azimuth):
+            if not (self.MIN_RANGE_CM < distance <= self.MAX_RANGE_CM):
                 continue
-            if not (0.0 < distance <= self.MAX_RANGE_CM and -90.0 <= azimuth <= 90.0):
-                continue
-            angle = math.radians(azimuth)
+            self._is_nlos = is_nlos
+            angle = math.radians(angle_deg)
             raw = (distance * math.sin(angle), distance * math.cos(angle))
             display_distance = min(distance, self.RADAR_RANGE_CM)
             scale = display_distance / distance
             display_target = (raw[0] * scale, raw[1] * scale)
-            if self._queue_target(display_target, distance, azimuth, raw):
+            if self._queue_target(display_target, distance, angle_deg, raw):
                 changed = True
         if changed:
             self.update()
 
     def clear(self):
+        self._parser.reset()
+        self._angle_filter.reset()
+        self._is_nlos = False
         self._trail.clear()
         self._trail.append(self._origin)
         self._target = self._origin
@@ -193,6 +207,62 @@ class UwbRadarWidget(QWidget):
             else:
                 path.lineTo(point)
         return path
+
+    def _draw_pulse_rings(self, painter, center, radius):
+        """Concentric waves expanding outward from the origin.
+
+        Decorative only. There is deliberately no rotating line: a sweep line
+        reads like a bearing indicator and would confuse the target plot, so
+        the "running" impression comes from the expanding wavefronts instead.
+        """
+        if radius < 4.0:
+            return
+        base = QColor("#2f8d82") if self._is_light else QColor("#4db9aa")
+        peak = 96 if self._is_light else 130
+        painter.setBrush(Qt.NoBrush)
+        for index in range(self.PULSE_RINGS):
+            phase = (self._ring_phase + index / self.PULSE_RINGS) % 1.0
+            ring_radius = radius * phase
+            if ring_radius < 3.0:
+                continue
+            # Fade in over the first 20 % of the travel, then fade out towards
+            # the rim so a new wave can take over without a visible jump.
+            strength = min(1.0, phase * 5.0) * (1.0 - phase) ** 1.5
+            if strength <= 0.02:
+                continue
+            halo = QColor(base)
+            halo.setAlpha(int(peak * strength * 0.35))
+            painter.setPen(QPen(halo, 4.0))
+            painter.drawEllipse(center, ring_radius, ring_radius)
+            core = QColor(base)
+            core.setAlpha(int(peak * strength))
+            painter.setPen(QPen(core, 1.5))
+            painter.drawEllipse(center, ring_radius, ring_radius)
+
+    def _draw_mask(self, painter, center, radius, clip):
+        """Semi-transparent radial vignette.
+
+        Only a soft darkening towards the rim: no lines of any kind, so it can
+        never be mistaken for a scan line or a bearing indicator. The alpha is
+        kept low so trail, grid and target stay readable underneath.
+        """
+        if self._is_light:
+            edge = QColor(70, 96, 112, 26)
+        else:
+            edge = QColor(0, 6, 10, 84)
+
+        clear = QColor(edge)
+        clear.setAlpha(0)
+        gradient = QRadialGradient(center, max(radius, 1.0) * 1.12)
+        gradient.setColorAt(0.0, clear)
+        gradient.setColorAt(0.55, clear)
+        gradient.setColorAt(1.0, edge)
+
+        painter.save()
+        painter.setClipPath(clip)
+        painter.setPen(Qt.NoPen)
+        painter.fillPath(clip, QBrush(gradient))
+        painter.restore()
 
     def paintEvent(self, _event):
         painter = QPainter(self)
@@ -241,6 +311,7 @@ class UwbRadarWidget(QWidget):
 
         painter.save()
         painter.setClipPath(clip)
+        self._draw_pulse_rings(painter, center, radius)
         to_point = lambda p: QPointF(
             center.x() + p[0] * pixels_per_cm,
             center.y() + p[1] * pixels_per_cm,
@@ -266,7 +337,11 @@ class UwbRadarWidget(QWidget):
         # Radial line and dot share the exact same end point.
         painter.setPen(QPen(line, 2))
         painter.drawLine(center, target)
+
+        # Overlay last so the sweep and grid fade into depth while the target
+        # dot and its halo (painted after) stay crisp.
         painter.restore()
+        self._draw_mask(painter, center, radius, clip)
 
         # The halo is painted outside the polar clip so it stays a full ring,
         # including when the target is sitting on the origin.
@@ -296,6 +371,8 @@ class UwbRadarWidget(QWidget):
             painter.setFont(font)
 
             data_text = f"{self._distance_cm:.0f} cm   {self._azimuth_deg:.1f}°"
+            if self._is_nlos:
+                data_text += "   NLoS"
             metrics = painter.fontMetrics()
             text_width = metrics.horizontalAdvance(data_text)
             x = (self.width() - text_width) / 2.0

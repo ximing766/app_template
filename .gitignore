@@ -221,3 +221,6 @@ __marimo__/
 **/dist/**
 **/.claude/**
 **/.codegraph/**
+# Runtime calibration trace written by the PnP scripts
+**/aoa_calib_report_*.txt
+**/aoa_range_tail_*.txt

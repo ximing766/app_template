@@ -16,6 +16,7 @@
 from datetime import datetime
 from threading import Thread, Condition, Event
 
+import math
 import os
 import queue
 import serial
@@ -221,11 +222,67 @@ UWB_SET_CALIBRATION_RX_ANT_DELAY_CALIB_CH9 = [0x2F, 0x21, 0x00, 0x10,
     0x02,                                                   # RX_ANT_DELAY_CALIB
     0x0D,                                                   # PAYLOAD LENGHT
     0x04,                                                   # Number of parameters
-                0x01, 0x00, 0x00,                           #     RX ID 0x01 - RX Delay
+                0x01, 0x20, 0x3B,                           #     RX ID 0x01 - RX Delay
                 0x02, 0x20, 0x3B,                           #     RX ID 0x02 - RX Delay
                 0x03, 0x20, 0x3B,                           #     RX ID 0x03 - RX Delay
                 0x04, 0x20, 0x3B                            #     RX ID 0x04 - RX Delay
 ]
+
+
+# ---------------------------------------------------------------------------
+# PDoA -> angle calibration table
+#
+# GET_DEVICE_CALIBRATION reads AOA_ANTENNAS_PDOA_CALIB back as 242 zero bytes on
+# this module, so the firmware has no mapping from a measured PDoA to a bearing:
+# every frame is reported as Azimuth -60deg (the table edge) with FOM 0%.
+# AOA_PHASEFLIP_ANTSPACING does read back 0x28 (40, i.e. 20 mm after the decoder
+# halves it), so the array geometry is known and the table can be derived from
+# the theoretical relation PDoA = 360 * (d / lambda) * sin(angle).
+#
+# These are *theoretical* values: good enough to make the firmware interpolate
+# and to check that the bearing follows the tag, but a product needs a real
+# per-angle measurement. Set AOA_CALIB_USE_THEORY = False to go back to the
+# template (all zero) table.
+# ---------------------------------------------------------------------------
+# The derived table below was accepted by SET_DEVICE_CALIBRATION (status 0x00)
+# but SESSION_INIT_RANGING then stopped producing any ranging notification, so
+# the firmware rejects it at session level. Keep sending the all-zero template
+# (which the device accepts and which keeps ranging alive); the AoA table needs
+# NXP's real per-angle measurements to be usable.
+AOA_CALIB_USE_THEORY = False
+AOA_CALIB_HALF_SPAN_DEG = 60        # grid runs -60 .. +60
+AOA_CALIB_STEP_DEG = 12             # 11 points per axis -> 242 bytes
+AOA_ANTENNA_SPACING_MM = 20.0       # AOA_PHASEFLIP_ANTSPACING 0x28 / 2
+AOA_WAVELENGTH_MM_CH9 = 299792458.0 / 7987.2e6 * 1000.0
+AOA_PDOA_DEG_PER_SIN = 360.0 * (AOA_ANTENNA_SPACING_MM / AOA_WAVELENGTH_MM_CH9)
+
+
+def _q97_bytes(value):
+    raw = max(-32768, min(32767, int(round(value * 128.0))))
+    return [raw & 0xFF, (raw >> 8) & 0xFF]
+
+
+def build_aoa_calib_table(axis):
+    """242-byte table of expected PDoA for each (tilt, pan) grid point."""
+    angles = list(range(-AOA_CALIB_HALF_SPAN_DEG,
+                        AOA_CALIB_HALF_SPAN_DEG + 1, AOA_CALIB_STEP_DEG))
+    table = []
+    for tilt in angles:
+        for pan in angles:
+            angle = pan if axis == "horizontal" else tilt
+            table += _q97_bytes(AOA_PDOA_DEG_PER_SIN * math.sin(math.radians(angle)))
+    return table
+
+
+def build_aoa_calib_frame(pair_id, axis, channel=0x09):
+    if AOA_CALIB_USE_THEORY:
+        data = build_aoa_calib_table(axis)
+    else:
+        data = [0x00] * (len(range(-AOA_CALIB_HALF_SPAN_DEG,
+                                  AOA_CALIB_HALF_SPAN_DEG + 1,
+                                  AOA_CALIB_STEP_DEG)) ** 2 * 2)
+    body = [channel, 0x62, 0xF4, 0x01, pair_id] + data
+    return [0x2F, 0x21, 0x00, len(body)] + body
 
 
 # Configure AoA calibration of the UWB device
@@ -305,6 +362,13 @@ UWB_SET_CALIBRATION_AOA_ANTENNAS_PDOA_CALIB_PAIR2_CH9 = [0x2F, 0x21, 0x00, 0xF7,
          0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, # Pan: 48
          0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00  # Pan: 60
 ]
+
+# The literal tables above are the NXP template (all zero) and are kept for
+# reference; the frames actually sent are generated from the array geometry.
+# Pair 0x01 (ANT2 + ANT3) is treated as the horizontal pair -> azimuth,
+# pair 0x02 (ANT1 + ANT3) as the vertical pair -> elevation.
+UWB_SET_CALIBRATION_AOA_ANTENNAS_PDOA_CALIB_PAIR1_CH9 = build_aoa_calib_frame(0x01, "horizontal")
+UWB_SET_CALIBRATION_AOA_ANTENNAS_PDOA_CALIB_PAIR2_CH9 = build_aoa_calib_frame(0x02, "vertical")
 
 UWB_SET_CALIBRATION_PDOA_OFFSET_CALIB_CH5 = [0x2F, 0x21, 0x00, 0x0A,
     0x05,                                                   # Channel ID
@@ -531,6 +595,19 @@ UWB_UPDATE_ANTENNA_CONFIG = [0x21, 0x03, 0x00, 0x0C] + SESSION_HANDLE + [
     0xE3, 0x1C, 0x04, 0x00, 0x02, 0x01, 0x00 # 2D antenna config
 ]
 
+# Read back what the device actually holds for the AoA relevant calibrations
+# (GET_DEVICE_CALIBRATION = 0x2F/0x22, response 0x4F/0x22 is decoded by viki.pl).
+# This separates "antenna spacing / phase flip never programmed" from "the
+# PDoA->angle table is empty", which both end up as Azimuth -60deg / FOM 0%.
+UWB_GET_CALIBRATION_ANTSPACING_CH9_PAIR1 = [0x2F, 0x22, 0x00, 0x03, 0x09, 0x05, 0x01]
+UWB_GET_CALIBRATION_ANTSPACING_CH9_PAIR2 = [0x2F, 0x22, 0x00, 0x03, 0x09, 0x05, 0x02]
+UWB_GET_CALIBRATION_PDOA_TABLE_CH9_PAIR1 = [0x2F, 0x22, 0x00, 0x03, 0x09, 0x62, 0x01]
+UWB_GET_CALIBRATION_PDOA_TABLE_CH9_PAIR2 = [0x2F, 0x22, 0x00, 0x03, 0x09, 0x62, 0x02]
+# Self-check: RX_ANT_DELAY_CALIB is written above with 0x203B for every RX ID.
+# Reading it back proves whether SET_DEVICE_CALIBRATION takes effect at all -
+# if the echo differs, no calibration in this script is being applied.
+UWB_GET_CALIBRATION_RX_ANT_DELAY_CH9_RX1 = [0x2F, 0x22, 0x00, 0x03, 0x09, 0x02, 0x01]
+
 
 ###########################################################
 class SIGINThandler():
@@ -609,6 +686,11 @@ stop_write_thread = False
 stop_read_thread = False
 stop_ipc_thread = False
 retry_cmd = False
+# Last time a UCI command was actually written to the port. start_auto_exit()
+# uses it to avoid tearing the process down while the queue is still draining.
+last_write_ts = 0.0
+# Set once RANGE_START really reached the board; the exit countdown waits for it.
+range_start_sent = False
 meas_idx = 1
 bin_store = False
 file_ipc = None
@@ -644,6 +726,84 @@ def output(string):
             pass
         
     return False
+
+
+# ---------------------------------------------------------------------------
+# Calibration audit trail
+#
+# The GUI log only keeps the beginning of a session, so the device calibration
+# traffic is also written next to this script. Replaying that file answers
+# "was the AoA calibration really programmed?" without scrolling the console.
+# ---------------------------------------------------------------------------
+
+def _calib_log_path():
+    here = os.path.dirname(os.path.abspath(__file__))
+    stem = os.path.splitext(os.path.basename(os.path.abspath(__file__)))[0]
+    return os.path.join(here, "aoa_calib_report_" + stem + ".txt")
+
+
+def reset_calib_log():
+    try:
+        with open(_calib_log_path(), "w", encoding="utf-8") as f:
+            f.write("Calibration / AoA setup trace for "
+                    + os.path.basename(os.path.abspath(__file__)) + "\n")
+    except Exception:
+        pass
+
+
+def record_calib(direction, frame):
+    """Append one SET/GET device calibration frame (0x2F21, 0x2F22 and replies)."""
+    try:
+        with open(_calib_log_path(), "a", encoding="utf-8") as f:
+            f.write(direction + " " + " ".join("{:02x}".format(b) for b in frame) + "\n")
+    except Exception:
+        pass
+
+
+# ---------------------------------------------------------------------------
+# Ranging tail capture
+#
+# Same reason as above: the console only keeps the first screen, so the most
+# recent SESSION_INFO_NTF frames (0x62/0x00) are mirrored to a file. It is a
+# ring buffer of the last _RANGE_TAIL_MAX frames, rewritten every 20 frames,
+# and can be fed straight to viki.pl to read the decoded Azimuth.
+# ---------------------------------------------------------------------------
+
+_RANGE_TAIL = []
+_RANGE_TAIL_MAX = 60
+_RANGE_COUNT = 0
+
+
+def _range_log_path():
+    here = os.path.dirname(os.path.abspath(__file__))
+    stem = os.path.splitext(os.path.basename(os.path.abspath(__file__)))[0]
+    return os.path.join(here, "aoa_range_tail_" + stem + ".txt")
+
+
+def reset_range_log():
+    global _RANGE_COUNT
+    _RANGE_TAIL.clear()
+    _RANGE_COUNT = 0
+    try:
+        with open(_range_log_path(), "w", encoding="utf-8") as f:
+            f.write("")
+    except Exception:
+        pass
+
+
+def record_range(frame):
+    global _RANGE_COUNT
+    _RANGE_TAIL.append(" ".join("{:02x}".format(b) for b in frame))
+    if len(_RANGE_TAIL) > _RANGE_TAIL_MAX:
+        del _RANGE_TAIL[0]
+    _RANGE_COUNT += 1
+    if _RANGE_COUNT % 20:
+        return
+    try:
+        with open(_range_log_path(), "w", encoding="utf-8") as f:
+            f.write("\n".join("NXPUCIR <= " + h for h in _RANGE_TAIL) + "\n")
+    except Exception:
+        pass
 
 
 def deg_to_rad(angle_deg):
@@ -893,6 +1053,8 @@ def write_to_serial_port():
     global serial_port
     global retry_cmd
     global is_timestamp
+    global last_write_ts
+    global range_start_sent
     
     usb_out_packet = bytearray()
     
@@ -945,8 +1107,15 @@ def write_to_serial_port():
             else:
                 output("NXPUCIX => " + "".join("{:02x} ".format(x) for x in uci_command))
 
+            if ((uci_command[0] == 0x2F and uci_command[1] in (0x21, 0x22)) or
+                    (uci_command[0] in (0x21, 0x22) and uci_command[1] in (0x00, 0x01, 0x03))):
+                record_calib("TX", uci_command)
+
             try:
                 serial_port.write(serial.to_bytes(usb_out_packet))
+                last_write_ts = time.time()
+                if (uci_command[0] == 0x22 and uci_command[1] == 0x00):
+                    range_start_sent = True
             except Exception as e:
                 output(f"(!) Serial port error while writing: {type(e).__name__}: {e}")
                 write_wait.release()
@@ -1042,6 +1211,13 @@ def read_from_serial_port():
                             else:
                                 is_stored = output("NXPUCIR <= " + "".join("{:02x} ".format(h) for h in uci_hdr) + \
                                       "".join("{:02x} ".format(p) for p in uci_payload))
+
+                            if (uci_hdr[0] in (0x41, 0x4F) and
+                                    uci_hdr[1] in (0x00, 0x01, 0x03, 0x21, 0x22)):
+                                record_calib("RX", bytes(uci_hdr) + bytes(uci_payload))
+
+                            if (uci_hdr[0] == 0x62 and uci_hdr[1] == 0x00):
+                                record_range(bytes(uci_hdr) + bytes(uci_payload))
                             
                             if len(uci_payload) == count:
                                 if (uci_hdr[0] & 0xF0) == 0x40: write_wait.notify()      # Notify the reception of RSP
@@ -1459,14 +1635,23 @@ def start_auto_exit(delay):
 
     RANGE_START is already queued; nothing is sent to stop the session, so the
     firmware keeps ranging while the serial port is released for the GUI log.
+
+    The countdown must never win over the command queue: every command waits
+    for its response (up to 0.25 s) and the two 247-byte calibration frames are
+    slow, so a fixed timer can expire while SESSION_INIT/RANGE_START are still
+    pending. That left the board configured but never ranging, and the GUI then
+    opened the port on a silent board. Wait for the queue to drain *and* for the
+    last write to settle instead.
     """
     def _worker():
-        # Wait for the command queue to drain (RANGE_START included), then let
-        # the board settle before tearing this process down.
-        deadline = time.time() + max(0.0, delay - 1.0)
-        while (time.time() < deadline) and (not command_queue.empty()):
+        # Hard cap so a stuck command cannot keep the port busy forever.
+        drain_deadline = time.time() + max(delay, 5.0) + 25.0
+        while (not range_start_sent) and time.time() < drain_deadline:
             time.sleep(0.05)
-        time.sleep(1.0)
+        # The queue empties when get() returns, while the bytes are still on the
+        # wire and the response is outstanding: wait for a quiet period too.
+        while (time.time() - last_write_ts) < 0.6 and time.time() < drain_deadline:
+            time.sleep(0.05)
         output("Board is ranging; closing this console so the port is free")
         session_status.set_all()
         go_stop.set()
@@ -1703,6 +1888,8 @@ def main():
 
     # Add the UCI Commands to sent
     output("Start adding commands to the queue...")
+    reset_calib_log()
+    reset_range_log()
     command_queue.put(UWB_INIT_BOARD_VARIANT)
     command_queue.put(UWB_RESET_DEVICE)
     command_queue.put([0x20, 0x02, 0x00, 0x00])  # Get Device Information
@@ -1720,8 +1907,10 @@ def main():
     # command_queue.put(UWB_SET_CALIBRATION_RSSI_CALIB_CONSTANT_LOW_PWR_CH9)  
     command_queue.put(UWB_SET_CALIBRATION_RX_ANT_DELAY_CALIB_CH5)
     command_queue.put(UWB_SET_CALIBRATION_RX_ANT_DELAY_CALIB_CH9)
-    # command_queue.put(UWB_SET_CALIBRATION_AOA_ANTENNAS_PDOA_CALIB_PAIR1_CH5)
-    # command_queue.put(UWB_SET_CALIBRATION_AOA_ANTENNAS_PDOA_CALIB_PAIR2_CH5)
+    # AoA calibration table: the derived (geometry-based) table made the
+    # firmware reject the session, so AOA_CALIB_USE_THEORY is False and this
+    # uploads the all-zero template the device accepts. Skip it entirely once a
+    # real measured table is available.
     command_queue.put(UWB_SET_CALIBRATION_AOA_ANTENNAS_PDOA_CALIB_PAIR1_CH9)
     command_queue.put(UWB_SET_CALIBRATION_AOA_ANTENNAS_PDOA_CALIB_PAIR2_CH9)
     command_queue.put(UWB_SET_CALIBRATION_PDOA_OFFSET_CALIB_CH5)
@@ -1730,6 +1919,12 @@ def main():
     command_queue.put(UWB_SET_CALIBRATION_AOA_THRESHOLD_PDOA_CH9)
     command_queue.put(UWB_SET_CALIBRATION_PDOA_MANUFACT_ZERO_OFFSET_CALIB_CH5)
     command_queue.put(UWB_SET_CALIBRATION_PDOA_MANUFACT_ZERO_OFFSET_CALIB_CH9)
+    # The GET_* calibration readbacks are diagnostics only: they add round trips
+    # to the configuration phase, which used to run past the exit countdown and
+    # leave the board configured but never ranging. Keep them commented out.
+    # command_queue.put(UWB_GET_CALIBRATION_ANTSPACING_CH9_PAIR1)
+    # command_queue.put(UWB_GET_CALIBRATION_ANTSPACING_CH9_PAIR2)
+    # command_queue.put(UWB_GET_CALIBRATION_RX_ANT_DELAY_CH9_RX1)
     # command_queue.put(UWB_SET_CALIBRATION_AOA_ANTENNAS_MULTIPOINT_CALIB_CH5)
     # command_queue.put(UWB_SET_CALIBRATION_AOA_ANTENNAS_MULTIPOINT_CALIB_CH9)
     

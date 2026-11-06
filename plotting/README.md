@@ -8,9 +8,21 @@
 plotting/
 ├── __init__.py       # 导出 LivePlotWidget / PlotCurveSpec
 ├── live_plot.py      # 主题感知的实时曲线控件
-├── pdoa_plot.py      # PDoA 时序曲线（Log / Radar / PDoA 视图）
+├── aoa_from_pdoa.py  # PDoA → 角度换算、滤波与日志帧解析（雷达 / PDoA 视图共用）
+├── AOA_FROM_PDOA.md  # 换算原理、量程、滤波与标定说明
+├── pdoa_plot.py      # PDoA 与换算角度的时序曲线（PDoA 视图）
 └── uwb_radar.py      # UWB 极坐标雷达（QPainter）
 ```
+
+PDoA → 角度的完整说明见 [AOA_FROM_PDOA.md](./AOA_FROM_PDOA.md)。要点：
+
+模组的 `AOA_ANTENNAS_PDOA_CALIB` 表为空（回读 242 字节全 0），因此设备上报的
+`Azimuth` 恒为 `-60.0°` 且 `FOM 0%`，不能直接使用。`aoa_from_pdoa.py` 在主机侧换算：
+
+$$\text{PDoA} = 360\cdot\frac{d}{\lambda}\sin\theta \quad\Longrightarrow\quad \theta=\arcsin\!\left(\frac{\text{PDoA}}{K}\right),\qquad K=360\cdot\frac{d}{\lambda}$$
+
+`d = 20 mm`（`AOA_PHASEFLIP_ANTSPACING` 回读 `0x28`）、`lambda = 37.53 mm`（CH9），
+故 `K ≈ 191.8°`；`|PDoA| ≤ 160°` 对应 `±56.5°`，超出视为相位回绕并丢弃。
 
 ## 快速使用
 
