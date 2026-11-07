@@ -134,7 +134,16 @@ class PdoaAngleFilter:
 
         self._reject_run = 0
         self._window.append(angle)
-        median = sorted(self._window)[len(self._window) // 2]
+        values = sorted(self._window)
+        midpoint = len(values) // 2
+        if len(values) % 2:
+            median = values[midpoint]
+        else:
+            # Even window: average the two middle samples. With WINDOW=2 this is
+            # a two-point moving average - unbiased and low-latency, unlike the
+            # old upper-middle pick which was a de-facto max() and skewed the
+            # bearing towards the larger of the last two samples.
+            median = (values[midpoint - 1] + values[midpoint]) / 2.0
         if self._value is None:
             self._value = median
         else:

@@ -29,23 +29,26 @@ class UwbRadarWidget(QWidget):
     that field is a fixed sentinel because the module has no PDoA->angle table.
     """
 
-    MAX_RANGE_CM = 500.0      # Maximum display range (clipped at 300 in radar)
-    RADAR_RANGE_CM = 300.0    # Range shown in radar display
+    MAX_RANGE_CM = 500.0      # Samples beyond this only update the header text
+    RADAR_RANGE_CM = 300.0    # Range shown in the radar display
     TRAIL_SIZE = 32
     MIN_RANGE_CM = 5.0
     PULSE_TICK_MS = 50
     PULSE_PHASE_STEP = 0.010     # 50 ms tick -> one ring every ~5 s
     PULSE_RINGS = 3              # overlapping waves for a continuous look
     # Interpolation only smooths the *movement* of the dot between two samples;
-    # it never touches the values. The numbers on screen are always the raw
-    # sample. Duration is kept below one sample period (~108 ms) so the dot
-    # still catches up before the next frame arrives.
+    # it never touches the values. The header numbers always show the raw
+    # sample, so they react instantly even while the dot is still animating or
+    # when the sample is clamped out of range. The floor is high enough that
+    # ordinary small movements still get several intermediate frames, while the
+    # ceiling stays below one sample period (~108 ms) so the dot catches up
+    # before the next frame arrives.
     ANIM_MS_PER_CM = 0.5
-    ANIM_MIN_MS = 20.0
+    ANIM_MIN_MS = 60.0
     ANIM_MAX_MS = 90.0
-    # Distance is never filtered: the display always shows the raw sample.
-    # The bearing goes through PdoaAngleFilter (see PdoaAngleFilter for the
-    # smoothing strength); set to False for a completely raw bearing.
+    # The header shows the raw distance and raw bearing; only the bearing used
+    # to *move the dot* goes through PdoaAngleFilter (see PdoaAngleFilter for
+    # the smoothing strength); set to False for a completely raw bearing.
     FILTER_BEARING = True
 
     def __init__(self, is_light=False, parent=None):
@@ -109,11 +112,13 @@ class UwbRadarWidget(QWidget):
         self._trail.append(self._target)
         self.update()
 
-    def _apply_sample(self, display_target, distance, azimuth):
-        """Take one raw sample: numbers update at once, the dot moves smoothly."""
+    def _apply_sample(self, display_target):
+        """Move the dot smoothly toward one sample's display position.
+
+        The header numbers are updated separately in :meth:`feed` from the raw
+        sample, so this method only drives the dot and trail animation.
+        """
         previous = self._target
-        self._distance_cm = distance
-        self._azimuth_deg = azimuth
         self._goal_target = display_target
 
         jump = math.hypot(display_target[0] - previous[0],
@@ -140,24 +145,36 @@ class UwbRadarWidget(QWidget):
     def feed(self, text: str):
         changed = False
         for distance, is_nlos, pdoa in self._parser.feed(text):
+            self._is_nlos = is_nlos
+            # The header always shows the raw sample values, never the smoothed
+            # ones: distance updates every frame, the bearing whenever the PDoA
+            # is usable, and neither depends on the dot moving.
+            self._distance_cm = distance
+            raw_angle = pdoa_to_angle(pdoa)
+            if raw_angle is not None:
+                self._azimuth_deg = raw_angle
+            changed = True
+
+            # Only position the dot when the sample is inside the display range
+            # and the bearing is usable; otherwise just the header refreshes.
             if not (self.MIN_RANGE_CM < distance <= self.MAX_RANGE_CM):
+                continue
+            if raw_angle is None:
                 continue
 
             if self.FILTER_BEARING:
                 angle_deg = self._angle_filter.update(pdoa, is_nlos)
             else:
-                angle_deg = pdoa_to_angle(pdoa)
+                angle_deg = raw_angle
             if angle_deg is None:
                 continue
 
-            self._is_nlos = is_nlos
             angle = math.radians(angle_deg)
             raw = (distance * math.sin(angle), distance * math.cos(angle))
             display_distance = min(distance, self.RADAR_RANGE_CM)
             scale = display_distance / distance
             display_target = (raw[0] * scale, raw[1] * scale)
-            self._apply_sample(display_target, distance, angle_deg)
-            changed = True
+            self._apply_sample(display_target)
         if changed:
             self.update()
 

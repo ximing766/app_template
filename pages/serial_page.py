@@ -388,6 +388,9 @@ class SerialPage(BasePage):
         self._config_collapsed = False
         self._active_role = None
         self._help_dialog = None
+        # One-click Config flow: remaining steps as (role, mode) pairs.
+        self._config_seq = []
+        self._config_running = False
 
         super().__init__("serial", parent)
 
@@ -436,13 +439,16 @@ class SerialPage(BasePage):
         layout.addWidget(self._title)
         layout.addStretch()
 
-        self.refresh_btn = QPushButton("Refresh")
-        self.refresh_btn.setFixedWidth(90)
-        self.refresh_btn.setMinimumHeight(32)
-        self.refresh_btn.setCursor(Qt.PointingHandCursor)
-        self.refresh_btn.setToolTip("Rescan serial ports")
-        self.refresh_btn.clicked.connect(self._refresh_ports)
-        layout.addWidget(self.refresh_btn)
+        self.config_btn = QPushButton("Config")
+        self.config_btn.setFixedWidth(90)
+        self.config_btn.setMinimumHeight(32)
+        self.config_btn.setCursor(Qt.PointingHandCursor)
+        self.config_btn.setToolTip(
+            "One-click setup: Initiator PnP, then Responder PnP, then open the "
+            "Initiator log and switch to the Radar view"
+        )
+        self.config_btn.clicked.connect(self._on_config_clicked)
+        layout.addWidget(self.config_btn)
 
         self.collapse_btn = QPushButton("\u25b2")
         self.collapse_btn.setFixedWidth(40)
@@ -839,7 +845,7 @@ class SerialPage(BasePage):
         self._append(
             role, f"=== {ROLE_TITLE[role]} {label} stopped (exit code {exit_code}) ==="
         )
-        if mode == "range" and exit_code == 0:
+        if mode == "range" and exit_code == 0 and not self._config_running:
             self._append(
                 role,
                 "=== board keeps ranging - click Open to watch its log ===",
@@ -857,6 +863,12 @@ class SerialPage(BasePage):
 
         self._refresh_active_log()
 
+        if self._config_running and mode == "range":
+            if exit_code == 0:
+                self._advance_config_seq()
+            else:
+                self._abort_config_seq()
+
     @Slot(str, str, str)
     def _on_session_failed(self, mode: str, role: str, message: str):
         self._append(role, f"(!) {message}")
@@ -873,6 +885,9 @@ class SerialPage(BasePage):
 
         self.show_error("Board", f"{ROLE_TITLE[role]}: {message}")
         self._refresh_active_log()
+
+        if self._config_running and mode == "range":
+            self._abort_config_seq()
 
     @Slot(str, str)
     def _on_runner_line(self, role: str, text: str):
@@ -935,11 +950,74 @@ class SerialPage(BasePage):
     # ------------------------------------------------------------------
 
     @Slot()
-    def _refresh_ports(self):
-        if self._scanner.isRunning():
-            self._scanner.request_scan()
-        else:
-            self._scanner.start()
+    def _on_config_clicked(self):
+        """One-click setup: PnP both boards, open the Initiator, show Radar.
+
+        The PnP script configures the board, starts ranging and exits on its
+        own, so each PnP step is complete when its ``stopped`` signal fires.
+        """
+        if self._config_running:
+            return
+        if self._mode["initiator"] or self._mode["responder"]:
+            self.show_warning(
+                "Config", "A board session is already running - stop it first."
+            )
+            return
+
+        ini = self._cards["initiator"]
+        res = self._cards["responder"]
+        ini_port = ini.current_port()
+        res_port = res.current_port()
+        if not ini_port or not res_port:
+            self.show_warning(
+                "Config", "Select a serial port for both boards first."
+            )
+            return
+        if ini_port == res_port:
+            self.show_error(
+                "Config", "The two boards must use different serial ports."
+            )
+            return
+
+        self._config_running = True
+        self._config_seq = [
+            ("initiator", "range"),
+            ("responder", "range"),
+            ("initiator", "monitor"),
+        ]
+        self.config_btn.setEnabled(False)
+        self._advance_config_seq()
+
+    def _advance_config_seq(self):
+        """Run the next Config step; a PnP step waits for its exit signal."""
+        while self._config_running and self._config_seq:
+            role, mode = self._config_seq[0]
+            card = self._cards[role]
+            # Force viki on: the Radar view needs the decoded PDoA lines.
+            self._start_session(
+                role, mode, card.current_port(), card.current_baud(), True
+            )
+            if self._mode[role] != mode:
+                # start() refused the session; the specific error is already shown.
+                self._abort_config_seq()
+                return
+            self._config_seq.pop(0)
+            if mode == "range":
+                # Wait for the PnP process to exit before the next step.
+                return
+            # monitor persists, so fall straight through to the next step.
+        self._finish_config_seq()
+
+    def _finish_config_seq(self):
+        self._config_running = False
+        self._config_seq = []
+        self.config_btn.setEnabled(True)
+        self._show_radar_view()
+
+    def _abort_config_seq(self):
+        self._config_running = False
+        self._config_seq = []
+        self.config_btn.setEnabled(True)
 
     @Slot()
     def _toggle_config(self):
@@ -960,6 +1038,11 @@ class SerialPage(BasePage):
         else:
             self._stack.setCurrentWidget(self._console)
             self._output_title.setText("Log")
+
+    def _show_radar_view(self):
+        """Switch the bottom view to the live radar target."""
+        self.view_buttons["radar"].setChecked(True)
+        self._on_view_changed(1)
 
     @Slot(int)
     def _on_view_changed(self, index: int):
