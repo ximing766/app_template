@@ -56,28 +56,42 @@ def pdoa_to_angle(pdoa_deg):
 
 
 class PdoaAngleFilter:
-    """Median + EMA smoothing with jump rejection.
+    """Median + adaptive-EMA smoothing with jump rejection.
 
     Raw PDoA is noisy (a few degrees of spread is normal) and occasionally
     flips to a wrapped value. A short median window removes single-frame
     spikes, the EMA keeps the display calm, and a jump larger than what a real
     hand movement can produce is dropped instead of being followed.
 
+    Two things keep the latency low:
+
+    * The EMA gain is error driven. Small errors (noise) use the gentle base
+      gain, a large error (the tag really moved) ramps up to ``ALPHA_FAST`` so
+      the display catches up within one or two samples instead of drifting
+      behind for seconds.
+    * A rejected jump is only a *suspicion*. If the same out-of-limit value
+      keeps arriving it is obviously not a spike, so the filter re-syncs to it
+      instead of freezing until the data happens to wander back.
+
     Non line of sight measurements are trusted less: tighter jump limit and
     slower tracking, because reflection paths bias the phase difference.
     """
 
-    WINDOW = 5
-    MAX_STEP_LOS_DEG = 35.0
-    MAX_STEP_NLOS_DEG = 18.0
-    ALPHA_LOS = 0.38
-    ALPHA_NLOS = 0.15
+    WINDOW = 2
+    MAX_STEP_LOS_DEG = 70.0
+    MAX_STEP_NLOS_DEG = 60.0
+    ALPHA_LOS = 0.95
+    ALPHA_NLOS = 0.85
+    ALPHA_FAST = 0.99
+    FAST_ERR_DEG = 2.0        # error at which the gain has fully ramped up
+    MAX_REJECT_RUN = 2        # sustained jump -> accept it instead of freezing
     MAX_INVALID_RUN = 12
 
     def __init__(self):
         self._window = deque(maxlen=self.WINDOW)
         self._value = None
         self._invalid_run = 0
+        self._reject_run = 0
         self._last_pdoa = None
 
     @property
@@ -88,6 +102,7 @@ class PdoaAngleFilter:
         self._window.clear()
         self._value = None
         self._invalid_run = 0
+        self._reject_run = 0
         self._last_pdoa = None
 
     def update(self, pdoa_deg, is_nlos=False):
@@ -105,14 +120,33 @@ class PdoaAngleFilter:
         if self._value is not None:
             limit = self.MAX_STEP_NLOS_DEG if is_nlos else self.MAX_STEP_LOS_DEG
             if abs(angle - self._value) > limit:
-                return None
+                self._reject_run += 1
+                if self._reject_run < self.MAX_REJECT_RUN:
+                    # Looks like a single-frame spike: ignore it.
+                    return None
+                # The value stays out of limits sample after sample, so it is a
+                # real movement, not a spike. Re-sync instead of freezing.
+                self._reject_run = 0
+                self._window.clear()
+                self._window.append(angle)
+                self._value = angle
+                return self._value
 
+        self._reject_run = 0
         self._window.append(angle)
         median = sorted(self._window)[len(self._window) // 2]
         if self._value is None:
             self._value = median
         else:
             alpha = self.ALPHA_NLOS if is_nlos else self.ALPHA_LOS
+            error = abs(median - self._value)
+            if error >= self.FAST_ERR_DEG:
+                alpha = self.ALPHA_FAST
+            elif error > 0.0:
+                # Ramp the gain with the error: noise stays smoothed, real
+                # movement is followed within a sample or two.
+                ratio = error / self.FAST_ERR_DEG
+                alpha += (self.ALPHA_FAST - alpha) * ratio
             self._value += alpha * (median - self._value)
         return self._value
 

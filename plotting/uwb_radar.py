@@ -16,7 +16,9 @@ from PySide6.QtGui import (
 )
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
-from plotting.aoa_from_pdoa import PdoaAngleFilter, UwbAoAFrameParser
+from plotting.aoa_from_pdoa import (
+    PdoaAngleFilter, UwbAoAFrameParser, pdoa_to_angle,
+)
 
 
 class UwbRadarWidget(QWidget):
@@ -29,14 +31,22 @@ class UwbRadarWidget(QWidget):
 
     MAX_RANGE_CM = 500.0      # Maximum display range (clipped at 300 in radar)
     RADAR_RANGE_CM = 300.0    # Range shown in radar display
-    MAX_JUMP_CM = 250.0
     TRAIL_SIZE = 32
-    CM_PER_FRAME = 8.0
-    MAX_INTERP_FRAMES = 30
     MIN_RANGE_CM = 5.0
     PULSE_TICK_MS = 50
     PULSE_PHASE_STEP = 0.010     # 50 ms tick -> one ring every ~5 s
     PULSE_RINGS = 3              # overlapping waves for a continuous look
+    # Interpolation only smooths the *movement* of the dot between two samples;
+    # it never touches the values. The numbers on screen are always the raw
+    # sample. Duration is kept below one sample period (~108 ms) so the dot
+    # still catches up before the next frame arrives.
+    ANIM_MS_PER_CM = 0.5
+    ANIM_MIN_MS = 20.0
+    ANIM_MAX_MS = 90.0
+    # Distance is never filtered: the display always shows the raw sample.
+    # The bearing goes through PdoaAngleFilter (see PdoaAngleFilter for the
+    # smoothing strength); set to False for a completely raw bearing.
+    FILTER_BEARING = True
 
     def __init__(self, is_light=False, parent=None):
         super().__init__(parent)
@@ -48,22 +58,19 @@ class UwbRadarWidget(QWidget):
         self._trail = deque([self._origin], maxlen=self.TRAIL_SIZE)
         self._target = self._origin
         self._goal_target = self._origin
-        self._last_raw_target = None
         self._has_measurement = False
         self._last_sample_time = None
+        # Raw sample values - what the on-screen numbers show.
         self._distance_cm = 0.0
         self._azimuth_deg = 0.0
-        self._start_distance_cm = 0.0
-        self._start_azimuth_deg = 0.0
-        self._goal_distance_cm = 0.0
-        self._goal_azimuth_deg = 0.0
-        self._animation_step = 0
-        self._animation_total = 0
+        # Animated dot position.
         self._start_target = self._origin
+        self._animation_start = 0.0
+        self._animation_duration_s = 0.0
         self._pulse_phase = 0.0
         self._ring_phase = 0.0       # expanding wavefront, decorative only
         self._timer = QTimer(self)
-        self._timer.setInterval(24)
+        self._timer.setInterval(16)
         self._timer.timeout.connect(self._advance_animation)
         # The halo keeps breathing even while the target is standing still.
         self._pulse_timer = QTimer(self)
@@ -82,87 +89,75 @@ class UwbRadarWidget(QWidget):
             self.update()
 
     def _advance_animation(self):
-        if self._animation_step < self._animation_total:
-            self._animation_step += 1
-            progress = self._animation_step / self._animation_total
-            # Smoothstep keeps the beginning and end of a move calm while the
-            # number of frames is still determined by the physical distance.
-            eased = progress * progress * (3.0 - 2.0 * progress)
-            self._target = (
-                self._start_target[0] +
-                (self._goal_target[0] - self._start_target[0]) * eased,
-                self._start_target[1] +
-                (self._goal_target[1] - self._start_target[1]) * eased,
-            )
-            self._distance_cm = (
-                self._start_distance_cm +
-                (self._goal_distance_cm - self._start_distance_cm) * eased
-            )
-            self._azimuth_deg = (
-                self._start_azimuth_deg +
-                (self._goal_azimuth_deg - self._start_azimuth_deg) * eased
-            )
-            if self._animation_step == self._animation_total:
-                self._target = self._goal_target
-                self._distance_cm = self._goal_distance_cm
-                self._azimuth_deg = self._goal_azimuth_deg
-            self._trail.append(self._target)
-            self.update()
-            if self._animation_step == self._animation_total:
-                self._timer.stop()
-
-    def _queue_target(self, raw, distance, azimuth, raw_measurement=None):
-        start = self._target
-        jump = math.hypot(raw[0] - start[0], raw[1] - start[1])
-        if raw_measurement is None:
-            raw_measurement = raw
-        if self._has_measurement and self._last_raw_target is not None:
-            raw_jump = math.hypot(
-                raw_measurement[0] - self._last_raw_target[0],
-                raw_measurement[1] - self._last_raw_target[1],
-            )
-            if raw_jump > self.MAX_JUMP_CM:
-                return False
-
-        self._start_target = start
-        self._goal_target = raw
-        self._last_raw_target = raw_measurement
-        self._start_distance_cm = self._distance_cm
-        self._start_azimuth_deg = self._azimuth_deg
-        self._goal_distance_cm = distance
-        self._goal_azimuth_deg = azimuth
-        self._animation_step = 0
-        self._animation_total = max(
-            1, min(self.MAX_INTERP_FRAMES, int(math.ceil(jump / self.CM_PER_FRAME)))
+        """Interpolate the dot between the previous and the new position."""
+        if self._animation_duration_s <= 0.0:
+            self._timer.stop()
+            return
+        elapsed = time.monotonic() - self._animation_start
+        progress = min(1.0, elapsed / self._animation_duration_s)
+        eased = progress * progress * (3.0 - 2.0 * progress)
+        self._target = (
+            self._start_target[0] +
+            (self._goal_target[0] - self._start_target[0]) * eased,
+            self._start_target[1] +
+            (self._goal_target[1] - self._start_target[1]) * eased,
         )
-        if not self._trail or self._trail[-1] != start:
-            self._trail.append(start)
+        if progress >= 1.0:
+            self._target = self._goal_target
+            self._animation_duration_s = 0.0
+            self._timer.stop()
+        self._trail.append(self._target)
+        self.update()
+
+    def _apply_sample(self, display_target, distance, azimuth):
+        """Take one raw sample: numbers update at once, the dot moves smoothly."""
+        previous = self._target
+        self._distance_cm = distance
+        self._azimuth_deg = azimuth
+        self._goal_target = display_target
+
+        jump = math.hypot(display_target[0] - previous[0],
+                          display_target[1] - previous[1])
+        duration_ms = min(self.ANIM_MAX_MS,
+                          max(self.ANIM_MIN_MS, jump * self.ANIM_MS_PER_CM))
+        self._start_target = previous
+        self._animation_start = time.monotonic()
+        self._animation_duration_s = duration_ms / 1000.0
+
+        if not self._trail or self._trail[-1] != previous:
+            self._trail.append(previous)
         self._has_measurement = True
         self._last_sample_time = time.monotonic()
-        self._timer.start()
-        if jump == 0.0:
-            self._target = raw
-            self._distance_cm = distance
-            self._azimuth_deg = azimuth
-            self._trail.append(raw)
-        return True
+
+        if jump < 0.5:
+            self._target = display_target
+            self._animation_duration_s = 0.0
+            self._trail.append(display_target)
+            self._timer.stop()
+        elif not self._timer.isActive():
+            self._timer.start()
 
     def feed(self, text: str):
         changed = False
         for distance, is_nlos, pdoa in self._parser.feed(text):
-            angle_deg = self._angle_filter.update(pdoa, is_nlos)
-            if angle_deg is None:
-                continue
             if not (self.MIN_RANGE_CM < distance <= self.MAX_RANGE_CM):
                 continue
+
+            if self.FILTER_BEARING:
+                angle_deg = self._angle_filter.update(pdoa, is_nlos)
+            else:
+                angle_deg = pdoa_to_angle(pdoa)
+            if angle_deg is None:
+                continue
+
             self._is_nlos = is_nlos
             angle = math.radians(angle_deg)
             raw = (distance * math.sin(angle), distance * math.cos(angle))
             display_distance = min(distance, self.RADAR_RANGE_CM)
             scale = display_distance / distance
             display_target = (raw[0] * scale, raw[1] * scale)
-            if self._queue_target(display_target, distance, angle_deg, raw):
-                changed = True
+            self._apply_sample(display_target, distance, angle_deg)
+            changed = True
         if changed:
             self.update()
 
@@ -175,17 +170,12 @@ class UwbRadarWidget(QWidget):
         self._target = self._origin
         self._goal_target = self._origin
         self._start_target = self._origin
-        self._last_raw_target = None
         self._has_measurement = False
         self._last_sample_time = None
         self._distance_cm = 0.0
         self._azimuth_deg = 0.0
-        self._start_distance_cm = 0.0
-        self._start_azimuth_deg = 0.0
-        self._goal_distance_cm = 0.0
-        self._goal_azimuth_deg = 0.0
-        self._animation_step = 0
-        self._animation_total = 0
+        self._animation_start = 0.0
+        self._animation_duration_s = 0.0
         self._timer.stop()
         self.update()
 

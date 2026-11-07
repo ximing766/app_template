@@ -11,7 +11,7 @@ plotting/
 ├── aoa_from_pdoa.py  # PDoA → 角度换算、滤波与日志帧解析（雷达 / PDoA 视图共用）
 ├── AOA_FROM_PDOA.md  # 换算原理、量程、滤波与标定说明
 ├── pdoa_plot.py      # PDoA 与换算角度的时序曲线（PDoA 视图）
-└── uwb_radar.py      # UWB 极坐标雷达（QPainter）
+└── uwb_radar.py      # UWB 极坐标雷达（QPainter，原始值直显）
 ```
 
 PDoA → 角度的完整说明见 [AOA_FROM_PDOA.md](./AOA_FROM_PDOA.md)。要点：
