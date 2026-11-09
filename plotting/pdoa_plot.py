@@ -44,10 +44,8 @@ class PDoAPlotWidget(QWidget):
             layout.addWidget(label)
             self._canvas = None
             self._ax = None
-            self._ax2 = None
             self._line = None
             self._glow = None
-            self._angle_line = None
             self._placeholder = None
             self._update_timer = None
             return
@@ -57,10 +55,9 @@ class PDoAPlotWidget(QWidget):
         self._canvas = FigureCanvas(self._fig)
         self._canvas.setStyleSheet("background: transparent;")
         self._ax = self._fig.add_subplot(111)
-        self._ax.set_facecolor((0, 0, 0, 0))
-        # Keep the plotting rectangle as large as possible: the twin axis only
-        # needs room for its tick labels, everything else is wasted space.
-        self._fig.subplots_adjust(left=0.085, right=0.895, top=0.94, bottom=0.12)
+        # Single axis: only PDoA is plotted. The bearing is shown in the title
+        # above the axes, so no twin axis / right margin is needed.
+        self._fig.subplots_adjust(left=0.085, right=0.97, top=0.90, bottom=0.12)
 
         self._glow, = self._ax.plot(
             [], [], linewidth=6.0, alpha=0.14, solid_capstyle="round"
@@ -68,12 +65,6 @@ class PDoAPlotWidget(QWidget):
         self._line, = self._ax.plot(
             [], [], linewidth=2.0, solid_capstyle="round"
         )
-        self._ax2 = self._ax.twinx()
-        self._ax2.set_facecolor((0, 0, 0, 0))
-        self._angle_line, = self._ax2.plot(
-            [], [], linewidth=1.6, linestyle="--", solid_capstyle="round"
-        )
-        self._ax2.set_ylim(-90, 90)
 
         self._placeholder = self._ax.text(
             0.5, 0.5, "Waiting for PDoA data",
@@ -128,7 +119,6 @@ class PDoAPlotWidget(QWidget):
         if values:
             self._glow.set_data(samples, values)
             self._line.set_data(samples, values)
-            self._angle_line.set_data(samples, angles)
             self._placeholder.set_visible(False)
             span = max(10, samples[-1] - samples[0] + 1)
             self._ax.set_xlim(samples[-1] - span + 1, samples[-1] + 1)
@@ -144,7 +134,6 @@ class PDoAPlotWidget(QWidget):
         else:
             self._glow.set_data([], [])
             self._line.set_data([], [])
-            self._angle_line.set_data([], [])
             self._placeholder.set_visible(True)
             self._ax.set_xlim(0, 10)
             self._ax.set_ylim(-5, 5)
@@ -162,7 +151,6 @@ class PDoAPlotWidget(QWidget):
         if self._line is not None:
             self._line.set_data([], [])
             self._glow.set_data([], [])
-            self._angle_line.set_data([], [])
             self._placeholder.set_visible(True)
             self._ax.set_xlim(0, 10)
             self._ax.set_ylim(-5, 5)
@@ -177,32 +165,35 @@ class PDoAPlotWidget(QWidget):
         self._is_light = is_light
         if is_light:
             self._text_color, grid, spine = "#2c3e50", "#d7dde5", "#a9b3bf"
-            line, glow, angle_color = "#2f6fd0", "#2f6fd0", "#d9822b"
+            line, glow = "#2f6fd0", "#2f6fd0"
+            # Same tint as the radar disc for the light theme
+            fig_bg  = (70/255, 96/255, 112/255, 0.12)
+            axes_bg = (70/255, 96/255, 112/255, 0.10)
         else:
             self._text_color, grid, spine = "#becbd0", "#3c4652", "#59646f"
-            line, glow, angle_color = "#55a2ff", "#55a2ff", "#ffb454"
+            line, glow = "#55a2ff", "#55a2ff"
+            # Same tint as the radar disc for the dark theme
+            fig_bg  = (0/255, 8/255, 14/255, 0.50)
+            axes_bg = (0/255, 8/255, 14/255, 0.38)
 
         if self._canvas is None:
             return
 
+        self._fig.patch.set_facecolor(fig_bg)
+        self._ax.set_facecolor(axes_bg)
+
         text = self._text_color
         self._line.set_color(line)
         self._glow.set_color(glow)
-        self._angle_line.set_color(angle_color)
         self._placeholder.set_color(text)
         self._ax.set_title(
-            "PDoA - Angle (RX pair 1)", color=text,
+            "PDoA (RX pair 1)", color=text,
             fontsize=11, fontweight="bold", pad=6,
         )
         self._ax.set_xlabel("Sample", color=text, fontsize=8, labelpad=2)
         self._ax.set_ylabel("PDoA (deg)", color=text, fontsize=8, labelpad=2)
         self._ax.tick_params(axis="both", colors=text, labelsize=8)
-        self._ax2.set_ylabel("Bearing (deg)", color=angle_color, fontsize=8, labelpad=2)
-        self._ax2.tick_params(axis="y", colors=angle_color, labelsize=8)
         for side in self._ax.spines.values():
-            side.set_color(spine)
-            side.set_linewidth(0.8)
-        for side in self._ax2.spines.values():
             side.set_color(spine)
             side.set_linewidth(0.8)
         self._ax.grid(True, color=grid, linewidth=0.6, alpha=0.9)

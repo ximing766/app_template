@@ -54,14 +54,14 @@ class PdoaAngleFilter:
     slower tracking, because reflection paths bias the phase difference.
     """
 
-    WINDOW = 2
+    WINDOW = 1
     MAX_STEP_LOS_DEG = 70.0
     MAX_STEP_NLOS_DEG = 60.0
     ALPHA_LOS = 0.95
     ALPHA_NLOS = 0.85
     ALPHA_FAST = 0.99
     FAST_ERR_DEG = 2.0        # error at which the gain has fully ramped up
-    MAX_REJECT_RUN = 2        # sustained jump -> accept it instead of freezing
+    MAX_REJECT_RUN = 1        # sustained jump -> accept it instead of freezing
     MAX_INVALID_RUN = 12
 
     def __init__(self):

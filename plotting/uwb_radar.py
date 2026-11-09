@@ -7,12 +7,10 @@ painting keeps the dependency and update path small.
 """
 
 import math
-import time
 
 from PySide6.QtCore import QPointF, QTimer, Qt
 from PySide6.QtGui import (
     QBrush, QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap,
-    QRadialGradient,
 )
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
@@ -45,10 +43,17 @@ class UwbRadarWidget(QWidget):
     RADAR_RANGE_CM = 300.0    # Range shown in the radar display
     MIN_RANGE_CM = 5.0
 
-    FRAME_INTERVAL_MS = 30
-    ANIM_MS = 25.0
+    FRAME_INTERVAL_MS = 25
 
-    ANIM_SNAP_CM = 10.0
+    # Exponential-approach constants.
+    # The gain blends from APPROACH_K_MIN (noise / tiny jitter) up to
+    # APPROACH_K_MAX (real physical movement) as the distance to the goal
+    # grows.  No snap threshold: every move, however small, gets a smooth
+    # slide rather than an instant teleport.
+    APPROACH_K_MIN = 0.15
+    APPROACH_K_MAX = 0.55
+    APPROACH_DIST_CM = 20.0    # distance at which gain saturates
+    SETTLE_THRESHOLD_CM = 0.2  # stop the frame timer once this close
 
     FILTER_BEARING = True
 
@@ -65,10 +70,6 @@ class UwbRadarWidget(QWidget):
         self._distance_cm = 0.0
         self._azimuth_deg = 0.0
         self._pdoa_deg = 0.0
-        # Animated dot position.
-        self._start_target = self._origin
-        self._animation_start = 0.0
-        self._animation_duration_s = 0.0
         # Cached background (grid, labels, vignette) so a repaint only draws
         # the moving parts.
         self._static_pixmap = None
@@ -88,70 +89,66 @@ class UwbRadarWidget(QWidget):
         self.apply_theme(is_light)
 
     def _on_frame(self):
-        """Advance the dot and repaint until it has reached its goal."""
+        """Advance the dot toward the goal and repaint.
+
+        The timer is started in :meth:`_apply_sample` and stopped inside
+        :meth:`_step_animation` once the dot has settled.
+        """
         self._step_animation()
         if self.isVisible():
             self.update()
-        if self._animation_duration_s <= 0.0:
-            self._frame_timer.stop()
 
     def hideEvent(self, event):
-        # A hidden view has nothing to animate; drop the timer so a background
-        # page can never keep the GUI thread busy.
+        # Stop the timer while hidden; snap to the current goal so the dot is
+        # already in position when the view comes back.
         self._frame_timer.stop()
-        self._animation_duration_s = 0.0
         self._target = self._goal_target
         super().hideEvent(event)
 
     def _step_animation(self):
-        """Interpolate the dot between the previous and the new position."""
-        if self._animation_duration_s <= 0.0:
-            return
-        elapsed = time.monotonic() - self._animation_start
-        progress = min(1.0, elapsed / self._animation_duration_s)
-        eased = progress * progress * (3.0 - 2.0 * progress)
-        self._target = (
-            self._start_target[0] +
-            (self._goal_target[0] - self._start_target[0]) * eased,
-            self._start_target[1] +
-            (self._goal_target[1] - self._start_target[1]) * eased,
-        )
-        if progress >= 1.0:
+        """Slide the dot toward the goal using an exponential approach.
+
+        Unlike a fixed-duration tween, this never restarts a new motion from a
+        fresh start point: each frame simply advances a fraction of the
+        remaining distance. The fraction grows with the distance so a real
+        movement (large displacement) snaps into place within a few frames
+        while tiny noise/jitter is smoothed. The frame timer keeps running
+        until the dot is within ``SETTLE_THRESHOLD_CM`` of the goal.
+        """
+        dx = self._goal_target[0] - self._target[0]
+        dy = self._goal_target[1] - self._target[1]
+        dist = math.hypot(dx, dy)
+        if dist <= self.SETTLE_THRESHOLD_CM:
             self._target = self._goal_target
-            self._animation_duration_s = 0.0
+            self._frame_timer.stop()
+            return
+        # Ramp the gain with distance: small errors move gently (kills jitter),
+        # large errors move fast (keeps up with a walking tag).
+        k = self.APPROACH_K_MIN + (self.APPROACH_K_MAX - self.APPROACH_K_MIN) * \
+            min(1.0, dist / self.APPROACH_DIST_CM)
+        self._target = (
+            self._target[0] + k * dx,
+            self._target[1] + k * dy,
+        )
 
     def _apply_sample(self, display_target):
-        """Move the dot smoothly toward one sample's display position.
+        """Slide the dot smoothly toward one sample's display position.
 
         The header numbers are updated separately in :meth:`feed` from the raw
-        sample, so this method only drives the dot animation.
+        sample, so this method only drives the dot motion.
         """
-        previous = self._target
         self._goal_target = display_target
 
         if not self.isVisible():
             # Nothing to animate while the view is hidden; just track the value
             # so the first paint after showing it is already correct.
             self._target = display_target
-            self._animation_duration_s = 0.0
             return
 
-        jump = math.hypot(display_target[0] - previous[0],
-                          display_target[1] - previous[1])
-        if jump < self.ANIM_SNAP_CM:
-            # Too small to be worth animating: land on it immediately.
-            self._target = display_target
-            self._animation_duration_s = 0.0
-            self._frame_timer.stop()
-            return
-
-        duration_ms = self.ANIM_MS
-        self._start_target = previous
-        self._animation_start = time.monotonic()
-        self._animation_duration_s = duration_ms / 1000.0
-        # Restart, not just resume: the blend starts now, so the tick must be
-        # measured from this sample rather than from the previous one.
-        self._frame_timer.start()
+        # Kick off the frame timer if it isn't already running; _step_animation
+        # stops it once the dot settles.
+        if not self._frame_timer.isActive():
+            self._frame_timer.start()
 
     def feed(self, text: str):
         changed = False
@@ -194,12 +191,9 @@ class UwbRadarWidget(QWidget):
         self._is_nlos = False
         self._target = self._origin
         self._goal_target = self._origin
-        self._start_target = self._origin
         self._distance_cm = 0.0
         self._azimuth_deg = 0.0
         self._pdoa_deg = 0.0
-        self._animation_start = 0.0
-        self._animation_duration_s = 0.0
         self._frame_timer.stop()
         self.update()
 
@@ -279,19 +273,18 @@ class UwbRadarWidget(QWidget):
             painter.drawText(QPointF(center.x() + 7, center.y() + radius * fraction),
                              f"{self.RADAR_RANGE_CM * fraction:.0f} cm")
 
-        # Vignette goes into the static layer too: it only depends on the size.
+        # A uniform tint across the whole polar disc so every range ring sits
+        # on the same background. Previously only the outer ring overlapped the
+        # vignette; the inner rings showed the page through, so they read as a
+        # different colour. The tint is opaque enough to read as a distinct
+        # radar surface against the page without turning into a solid slab.
         if self._is_light:
-            edge = QColor(70, 96, 112, 26)
+            disc = QColor(70, 96, 112, 60)
         else:
-            edge = QColor(0, 6, 10, 84)
-        clear = QColor(edge)
-        clear.setAlpha(0)
-        gradient = QRadialGradient(center, max(radius, 1.0) * 1.12)
-        gradient.setColorAt(0.0, clear)
-        gradient.setColorAt(0.55, clear)
-        gradient.setColorAt(1.0, edge)
+            disc = QColor(0, 8, 14, 130)
         painter.setPen(Qt.NoPen)
-        painter.fillPath(clip, QBrush(gradient))
+        painter.setBrush(disc)
+        painter.drawPath(clip)
 
         painter.end()
 

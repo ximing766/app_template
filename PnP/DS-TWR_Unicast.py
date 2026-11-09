@@ -197,9 +197,9 @@ UWB_SET_CALIBRATION_RX_ANT_DELAY_CALIB_CH9 = [0x2F, 0x21, 0x00, 0x10,
     0x0D,                                                   # PAYLOAD LENGHT
     0x04,                                                   # Number of parameters
                 0x01, 0x00, 0x00,                           #     RX ID 0x01 - RX Delay
-                0x02, 0x20, 0x3B,                           #     RX ID 0x02 - RX Delay
-                0x03, 0x20, 0x3B,                           #     RX ID 0x03 - RX Delay
-                0x04, 0x20, 0x3B                            #     RX ID 0x04 - RX Delay
+                0x02, 0x95, 0x3A,                           #     RX ID 0x02 - RX Delay
+                0x03, 0x95, 0x3A,                           #     RX ID 0x03 - RX Delay
+                0x04, 0x95, 0x3A                            #     RX ID 0x04 - RX Delay
 ]
 
 
