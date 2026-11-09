@@ -1,27 +1,4 @@
 # -*- coding: utf-8 -*-
-"""Angle of arrival reconstructed from PDoA on the host side.
-
-The module reports an empty PDoA->angle calibration table
-(AOA_ANTENNAS_PDOA_CALIB reads back as 242 zero bytes), so its own ``Azimuth``
-field is a fixed ``-60.0 deg`` sentinel with ``FOM 0%``. The phase difference
-is still measured correctly, so the bearing is computed here instead:
-
-    PDoA[deg] = 360 * (d / lambda) * sin(theta)
-    theta     = asin(PDoA / K)        with  K = 360 * d / lambda
-
-``d`` is the RX antenna spacing and ``lambda`` the channel 9 wavelength:
-
-* ``AOA_PHASEFLIP_ANTSPACING`` reads back as ``0x28`` = 40, which the device
-  decoder halves, so ``d = 20 mm``.
-* channel 9 centre frequency is 7987.2 MHz, ``lambda = 37.53 mm``.
-
-That gives ``K = 191.8 deg``, so ``|PDoA| = 160 deg`` corresponds to a bearing
-of +/-56.5 deg. A measured PDoA beyond +/-160 deg is rejected: the phase wraps
-there and ``asin()`` would fold it back to a plausible but wrong bearing.
-
-See ``AOA_FROM_PDOA.md`` next to this file for the full derivation and the
-calibration dead-end that made the host-side conversion necessary.
-"""
 
 import math
 import re
@@ -139,10 +116,6 @@ class PdoaAngleFilter:
         if len(values) % 2:
             median = values[midpoint]
         else:
-            # Even window: average the two middle samples. With WINDOW=2 this is
-            # a two-point moving average - unbiased and low-latency, unlike the
-            # old upper-middle pick which was a de-facto max() and skewed the
-            # bearing towards the larger of the last two samples.
             median = (values[midpoint - 1] + values[midpoint]) / 2.0
         if self._value is None:
             self._value = median

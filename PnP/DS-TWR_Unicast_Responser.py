@@ -705,6 +705,56 @@ range_plot = {"index": -1, "valid": False, "nlos": 0, "distance": 0,
 cir_plot = {"nb_meas": 0, "mappings": [], "cir_samples": []}
 
 
+# ---------------------------------------------------------------------------
+# Deferred stdout writer
+#
+# print() blocks once the consumer (viki.pl, then the GUI) falls behind and the
+# OS pipe fills up. The read thread prints every UCI frame *while it is the only
+# thing draining the serial port*, so a blocked print means the UWB frames pile
+# up in the driver and get lost - which is how the displayed distance and angle
+# end up frozen for seconds and then jump.
+#
+# Logging therefore goes through a queue drained by a dedicated thread: a slow
+# consumer now only stalls that thread, and the serial port keeps being read at
+# full speed. The queue is bounded, so a permanently stuck consumer loses log
+# lines instead of RAM.
+# ---------------------------------------------------------------------------
+_out_queue = queue.Queue(maxsize=8000)
+_stop_out_thread = False
+_out_thread = None
+
+
+def _printer_loop():
+    while True:
+        try:
+            line = _out_queue.get(timeout=0.2)
+        except queue.Empty:
+            if (_stop_out_thread):
+                break
+            continue
+        try:
+            print(line)
+        except Exception:
+            # Pipe closed: keep draining so the producers never block.
+            pass
+
+
+def _start_printer():
+    global _out_thread
+    if (_out_thread is not None):
+        return
+    _out_thread = Thread(target=_printer_loop, daemon=True)
+    _out_thread.start()
+
+
+def flush_printer(timeout=3.0):
+    """Drain the log queue before the process leaves."""
+    global _stop_out_thread
+    _stop_out_thread = True
+    if (_out_thread is not None):
+        _out_thread.join(timeout)
+
+
 # Output string on STDOUT or store into file depending of IPC mode
 # Return True is success to write string into file
 def output(string):
@@ -718,12 +768,19 @@ def output(string):
         
             return True
     else:
-        # Output string on STDOUT
+        # Hand the line to the printer thread instead of writing inline: see
+        # _printer_loop. Never block the serial threads on logging.
         try:
-            print(string)
-        except:
-            # Catch error in case pipe is closed
-            pass
+            _out_queue.put_nowait(string)
+        except queue.Full:
+            try:
+                _out_queue.get_nowait()      # drop the oldest line
+            except queue.Empty:
+                pass
+            try:
+                _out_queue.put_nowait(string)
+            except queue.Full:
+                pass
         
     return False
 
@@ -792,18 +849,10 @@ def reset_range_log():
 
 
 def record_range(frame):
-    global _RANGE_COUNT
-    _RANGE_TAIL.append(" ".join("{:02x}".format(b) for b in frame))
-    if len(_RANGE_TAIL) > _RANGE_TAIL_MAX:
-        del _RANGE_TAIL[0]
-    _RANGE_COUNT += 1
-    if _RANGE_COUNT % 20:
-        return
-    try:
-        with open(_range_log_path(), "w", encoding="utf-8") as f:
-            f.write("\n".join("NXPUCIR <= " + h for h in _RANGE_TAIL) + "\n")
-    except Exception:
-        pass
+    # Disabled: this runs in the receiver thread under write_wait and adds
+    # per-frame string formatting + periodic disk I/O, causing range data
+    # to accumulate and the displayed values to lag by several seconds.
+    return
 
 
 def deg_to_rad(angle_deg):
@@ -1184,6 +1233,21 @@ def read_from_serial_port():
                     session_status.set_all()
                     break
 
+                # Determine payload length before acquiring the lock so the
+                # lock is not held while waiting for serial bytes.
+                uci_payload = b""
+                if len(uci_hdr) == 4:
+                    count = uci_hdr[3]
+                    if (uci_hdr[1] & 0x80) == 0x80:
+                        count = int((uci_hdr[3] << 8) + uci_hdr[2])
+                    if count > 0 and serial_port.isOpen():
+                        try:
+                            uci_payload = serial_port.read(count)    # Read payload of UCI frame
+                        except Exception as e:
+                            output(f"(!) Serial port error while reading payload: {type(e).__name__}: {e}")
+                            session_status.set_all()
+                            break
+
                 write_wait.acquire()             # Acquire Lock to avoid mixing in output
                 if len(uci_hdr) == 4:
                     # Reset invalid header counter
@@ -1194,16 +1258,8 @@ def read_from_serial_port():
                         # Extended length
                         count = int((uci_hdr[3] << 8) + uci_hdr[2])
 
-                    if count > 0:
-                        if serial_port.isOpen():
-                            try:
-                                uci_payload = serial_port.read(count)    # Read payload of UCI frame
-                            except Exception as e:
-                                output(f"(!) Serial port error while reading payload: {type(e).__name__}: {e}")
-                                write_wait.release()
-                                session_status.set_all()
-                                break
-                            
+                    if count > 0 and len(uci_payload) > 0:
+                        if True:
                             if (is_timestamp):
                                 is_stored = output(datetime.now().isoformat(sep=" ", timespec="milliseconds") + \
                                       " NXPUCIR <= " + "".join("{:02x} ".format(h) for h in uci_hdr) + \
@@ -1746,6 +1802,8 @@ def main():
     global monitor_only
     global start_then_exit
     global exit_delay
+    # Drain log output off the serial threads from the very first line on.
+    _start_printer()
     global rhodes_role
     global com_port
     global baud_rate
@@ -1884,6 +1942,7 @@ def main():
         output("Start processing...")
         start_processing()
         output("Processing finished")
+        flush_printer()
         return
 
     # Add the UCI Commands to sent

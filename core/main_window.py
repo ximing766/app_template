@@ -4,7 +4,7 @@
 
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QPoint, QSize, QTimer, QEvent, Signal
+from PySide6.QtCore import Qt, QPoint, QRectF, QSize, QTimer, QEvent, Signal
 from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPixmap, QPainterPath
 from PySide6.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
@@ -297,6 +297,8 @@ class MainWindow(QMainWindow):
         # Background
         self.background_cache = None
         self.last_window_size = QSize()
+        self._background_pixmap = None
+        self._background_key = None
 
         # Frameless window
         self.setWindowFlag(Qt.FramelessWindowHint)
@@ -573,6 +575,7 @@ class MainWindow(QMainWindow):
 
     def _on_background_changed(self, bg_path):
         self.background_cache = None
+        self._background_pixmap = None
         self._apply_window_style()
         self.update()
 
@@ -585,28 +588,60 @@ class MainWindow(QMainWindow):
         if self.background_cache is None or self.size() != self.last_window_size:
             self._update_background_cache(bg_config)
 
-        radius = getattr(self, "_corner_radius", 10)
         painter = QPainter(self)
+        painter.drawPixmap(0, 0, self._composited_background(bg_config))
+        painter.end()
+        super().paintEvent(event)
+
+    def _composited_background(self, bg_config):
+        """Theme fill plus the image at its opacity, clipped to the window shape.
+
+        Rendered once per size/theme/opacity and then simply blitted. Doing it
+        inline on every paintEvent meant rebuilding a rounded clip path and
+        alpha-compositing the whole window each time - and any child that
+        repaints at the data rate drags that work along with it.
+        """
+        radius = getattr(self, "_corner_radius", 10)
+        opacity = float(bg_config.get('opacity', 1.0))
+        theme = self.config_manager.get_theme()
+        image_key = (self.background_cache.cacheKey()
+                     if self.background_cache is not None else 0)
+        key = (self.width(), self.height(), theme, round(opacity, 3),
+               radius, image_key)
+        if key == self._background_key and self._background_pixmap is not None:
+            return self._background_pixmap
+
+        dpr = self.devicePixelRatioF()
+        pixmap = QPixmap(max(1, int(self.width() * dpr)),
+                         max(1, int(self.height() * dpr)))
+        pixmap.setDevicePixelRatio(dpr)
+        pixmap.fill(Qt.transparent)
+
+        painter = QPainter(pixmap)
         painter.setRenderHint(QPainter.Antialiasing, True)
         painter.setRenderHint(QPainter.SmoothPixmapTransform, True)
 
         # Clip to the rounded window shape so the image never bleeds past corners
         path = QPainterPath()
-        path.addRoundedRect(self.rect().adjusted(0, 0, -1, -1).toRectF(), radius, radius)
+        path.addRoundedRect(QRectF(self.rect()).adjusted(0, 0, -1, -1),
+                            radius, radius)
         painter.setClipPath(path)
 
-        theme = self.config_manager.get_theme()
-        painter.fillRect(self.rect(), QColor("#f0f2f5" if theme == "light" else "#282c34"))
+        painter.fillRect(self.rect(),
+                         QColor("#f0f2f5" if theme == "light" else "#282c34"))
 
         if self.background_cache and not self.background_cache.isNull():
-            painter.setOpacity(bg_config.get('opacity', 1.0))
+            painter.setOpacity(opacity)
             # Center the (expanded) pixmap instead of anchoring top-left
             pm = self.background_cache
             x = (self.width() - pm.width()) // 2
             y = (self.height() - pm.height()) // 2
             painter.drawPixmap(x, y, pm)
         painter.end()
-        super().paintEvent(event)
+
+        self._background_pixmap = pixmap
+        self._background_key = key
+        return pixmap
 
     def _update_background_cache(self, bg_config):
         current_image = bg_config.get('current_image')

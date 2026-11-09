@@ -1,4 +1,4 @@
-set portResponder=COM36
+set portResponder=COM33
 set nbMeas=1000
 set file=CH9_TRA2_RxC_RS3_vs_IS1_cal_Run3
 

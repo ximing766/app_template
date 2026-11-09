@@ -164,6 +164,9 @@ class BoardCard(QFrame):
         # Viki decoder toggle
         self.viki_check = QCheckBox("Viki")
         self.viki_check.setCursor(Qt.PointingHandCursor)
+        # Decoding is what the Radar and PDoA views consume, so it is on by
+        # default; the raw hex log is still available by clearing the box.
+        self.viki_check.setChecked(True)
         self.viki_check.setToolTip(
             "Decode the raw UCI traffic through viki.pl.\n"
             "Off keeps the plain raw log."
@@ -391,6 +394,8 @@ class SerialPage(BasePage):
         # One-click Config flow: remaining steps as (role, mode) pairs.
         self._config_seq = []
         self._config_running = False
+        # Last port list seen by the scanner, so an unchanged list costs nothing.
+        self._port_signature = None
 
         super().__init__("serial", parent)
 
@@ -533,7 +538,7 @@ class SerialPage(BasePage):
         )
         toolbar.addStretch()
 
-        self.autoscroll_check = QCheckBox("Auto-scroll")
+        self.autoscroll_check = QCheckBox("Auto")
         self.autoscroll_check.setChecked(True)
         self.autoscroll_check.setCursor(Qt.PointingHandCursor)
         self.autoscroll_check.setToolTip("Keep the log pinned to the newest line")
@@ -715,11 +720,8 @@ class SerialPage(BasePage):
             "<p><b>3. Open</b><br>Only listens to the selected port and displays incoming "
             "log data. It sends no UCI command.</p>"
             "<p><b>4. View selector</b><br>Choose <b>Log</b>, <b>Radar</b> or <b>PDoA</b>. "
-            "The radar shows a live target at the origin until the first sample arrives. "
-            "Radar and PDoA compute the bearing from the RX pair 1 PDoA of the "
-            "Viki-decoded log, because the module has no built-in PDoA to angle table.</p>"
             "<p><b>5. Controls</b><br><b>Clear</b> resets the active view and "
-            "<b>Auto-scroll</b> follows new log lines. Enable <b>Viki</b> when decoded "
+            "<b>Auto</b> follows new log lines. Enable <b>Viki</b> when decoded "
             "UCI output is needed. Use the arrow button to collapse the board controls.</p>"
         )
         layout.addWidget(browser, 1)
@@ -1077,6 +1079,13 @@ class SerialPage(BasePage):
     @Slot(list)
     def _on_ports_found(self, ports):
         ports = list(ports)
+        # The scanner re-emits every REFRESH_INTERVAL_MS. Rebuilding every card's
+        # combo box (clear + addItem + tooltips + action-state update) on each
+        # pass was a periodic hitch on the GUI thread while data was streaming.
+        signature = tuple(sorted(ports))
+        if signature == self._port_signature:
+            return
+        self._port_signature = signature
         for card in self._cards.values():
             card.set_ports(ports)
         self._autoselect_ports([d for d, _ in ports])

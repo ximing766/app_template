@@ -1,4 +1,4 @@
-set portInitiator=COM10
+set portInitiator=COM4
 set nbMeas=%1
 set binPath=%2
 

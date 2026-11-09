@@ -1,17 +1,4 @@
 # -*- coding: utf-8 -*-
-"""Real-time PDoA plot with the bearing derived from it.
-
-The chart is rendered with matplotlib's QtAgg backend. Colours follow the
-application theme and the canvas is transparent, which lets the page card
-background show through.
-
-Two series are drawn against the sample index:
-
-* PDoA in degrees (left axis) - the raw phase difference of RX pair 1.
-* Bearing in degrees (right axis) - computed from the PDoA on the host, see
-  :mod:`plotting.aoa_from_pdoa`. The device ``Azimuth`` field is not used: it
-  is a fixed sentinel because the module ships without a PDoA->angle table.
-"""
 
 from collections import deque
 
@@ -31,7 +18,8 @@ except Exception:  # pragma: no cover - missing optional dependency
 class PDoAPlotWidget(QWidget):
     """Scrolling time-series plot of PDoA and the bearing derived from it."""
 
-    MAX_POINTS = 500
+    MAX_POINTS = 240
+    UPDATE_INTERVAL_MS = 120
 
     def __init__(self, is_light=False, parent=None):
         super().__init__(parent)
@@ -95,10 +83,15 @@ class PDoAPlotWidget(QWidget):
         layout.addWidget(self._canvas, 1)
 
         self._update_timer = QTimer(self)
-        self._update_timer.setInterval(33)   # ~30 FPS
+        self._update_timer.setInterval(self.UPDATE_INTERVAL_MS)
         self._update_timer.timeout.connect(self._do_update)
         self._update_timer.start()
         self.apply_theme(is_light)
+
+    def showEvent(self, event):
+        # The canvas may have skipped redraws while hidden; catch up now.
+        self._pending_update = True
+        super().showEvent(event)
 
     # ------------------------------------------------------------------
     # Data
@@ -122,6 +115,11 @@ class PDoAPlotWidget(QWidget):
     def _do_update(self):
         if not self._pending_update or self._canvas is None:
             return
+        # Never render an invisible canvas: matplotlib's draw_idle() performs a
+        # full Agg render even when the widget is hidden (~85 ms), which is what
+        # made the whole app feel slow while the PDoA view was not even open.
+        if not self.isVisible():
+            return
         values = list(self._pdoa_data)
         samples = list(self._sample_data)
         angles = list(self._angle_data)
@@ -138,7 +136,7 @@ class PDoAPlotWidget(QWidget):
             pad = max(1.0, (high - low) * 0.18)
             self._ax.set_ylim(low - pad, high + pad)
             self._ax.set_title(
-                "PDoA {:.1f} deg   ->   bearing {:+.1f} deg".format(
+                "PDoA {:.1f}   ->   bearing {:+.1f} deg".format(
                     values[-1], angles[-1]),
                 color=getattr(self, "_text_color", "#becbd0"),
                 fontsize=11, fontweight="bold", pad=9,

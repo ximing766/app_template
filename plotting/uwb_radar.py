@@ -8,11 +8,11 @@ painting keeps the dependency and update path small.
 
 import math
 import time
-from collections import deque
 
 from PySide6.QtCore import QPointF, QTimer, Qt
 from PySide6.QtGui import (
-    QBrush, QColor, QPainter, QPainterPath, QPen, QRadialGradient,
+    QBrush, QColor, QFont, QFontMetrics, QPainter, QPainterPath, QPen, QPixmap,
+    QRadialGradient,
 )
 from PySide6.QtWidgets import QVBoxLayout, QWidget
 
@@ -20,35 +20,36 @@ from plotting.aoa_from_pdoa import (
     PdoaAngleFilter, UwbAoAFrameParser, pdoa_to_angle,
 )
 
+# Worst-case header line. The real values are formatted to the same character
+# count so the block can be centred once and never shifts horizontally.
+_HEADER_TEMPLATE = "{} cm {}°  {}".format(
+    "0" * 5, " " * 6, " " * 4,
+)
+
+
+def _fixed(value, width, decimals, sign=False):
+    """Format ``value`` into a fixed-width string.
+
+    Overflow is signalled with ``*`` characters so the column width - and
+    therefore the header layout - never changes.
+    """
+    fmt = "{:>+{w}.{d}f}" if sign else "{:>{w}.{d}f}"
+    text = fmt.format(value, w=width, d=decimals)
+    return "*" * width if len(text) > width else text
+
 
 class UwbRadarWidget(QWidget):
-    """Draw a smoothed target in a -90deg..90deg lower-half polar display.
 
-    The bearing comes from the host-side PDoA conversion (see
-    :mod:`plotting.aoa_from_pdoa`), not from the device ``Azimuth`` field:
-    that field is a fixed sentinel because the module has no PDoA->angle table.
-    """
 
     MAX_RANGE_CM = 500.0      # Samples beyond this only update the header text
     RADAR_RANGE_CM = 300.0    # Range shown in the radar display
-    TRAIL_SIZE = 32
     MIN_RANGE_CM = 5.0
-    PULSE_TICK_MS = 50
-    PULSE_PHASE_STEP = 0.010     # 50 ms tick -> one ring every ~5 s
-    PULSE_RINGS = 3              # overlapping waves for a continuous look
-    # Interpolation only smooths the *movement* of the dot between two samples;
-    # it never touches the values. The header numbers always show the raw
-    # sample, so they react instantly even while the dot is still animating or
-    # when the sample is clamped out of range. The floor is high enough that
-    # ordinary small movements still get several intermediate frames, while the
-    # ceiling stays below one sample period (~108 ms) so the dot catches up
-    # before the next frame arrives.
-    ANIM_MS_PER_CM = 0.5
-    ANIM_MIN_MS = 60.0
-    ANIM_MAX_MS = 90.0
-    # The header shows the raw distance and raw bearing; only the bearing used
-    # to *move the dot* goes through PdoaAngleFilter (see PdoaAngleFilter for
-    # the smoothing strength); set to False for a completely raw bearing.
+
+    FRAME_INTERVAL_MS = 30
+    ANIM_MS = 25.0
+
+    ANIM_SNAP_CM = 10.0
+
     FILTER_BEARING = True
 
     def __init__(self, is_light=False, parent=None):
@@ -58,43 +59,53 @@ class UwbRadarWidget(QWidget):
         self._angle_filter = PdoaAngleFilter()
         self._is_nlos = False
         self._origin = (0.0, 0.0)
-        self._trail = deque([self._origin], maxlen=self.TRAIL_SIZE)
         self._target = self._origin
         self._goal_target = self._origin
-        self._has_measurement = False
-        self._last_sample_time = None
         # Raw sample values - what the on-screen numbers show.
         self._distance_cm = 0.0
         self._azimuth_deg = 0.0
+        self._pdoa_deg = 0.0
         # Animated dot position.
         self._start_target = self._origin
         self._animation_start = 0.0
         self._animation_duration_s = 0.0
-        self._pulse_phase = 0.0
-        self._ring_phase = 0.0       # expanding wavefront, decorative only
-        self._timer = QTimer(self)
-        self._timer.setInterval(16)
-        self._timer.timeout.connect(self._advance_animation)
-        # The halo keeps breathing even while the target is standing still.
-        self._pulse_timer = QTimer(self)
-        self._pulse_timer.setInterval(self.PULSE_TICK_MS)
-        self._pulse_timer.timeout.connect(self._advance_pulse)
-        self._pulse_timer.start()
+        # Cached background (grid, labels, vignette) so a repaint only draws
+        # the moving parts.
+        self._static_pixmap = None
+        self._static_key = None
+        self._static_geometry = None
+        # Cached header font/width: building a QFont and measuring the template
+        # four times on every repaint was pure waste.
+        self._header_font = None
+        self._header_font_key = None
+        self._header_width = 0
+        # Runs only while the dot is interpolating, never permanently.
+        self._frame_timer = QTimer(self)
+        self._frame_timer.setInterval(self.FRAME_INTERVAL_MS)
+        self._frame_timer.setSingleShot(False)
+        self._frame_timer.timeout.connect(self._on_frame)
         self.setMinimumSize(280, 220)
         self.apply_theme(is_light)
 
-    def _advance_pulse(self):
-        self._pulse_phase = (self._pulse_phase + 0.09) % 1.0
-        # The wavefront keeps expanding whether or not a target is present, so
-        # the view reads as "radar running" even before the first sample.
-        self._ring_phase = (self._ring_phase + self.PULSE_PHASE_STEP) % 1.0
+    def _on_frame(self):
+        """Advance the dot and repaint until it has reached its goal."""
+        self._step_animation()
         if self.isVisible():
             self.update()
+        if self._animation_duration_s <= 0.0:
+            self._frame_timer.stop()
 
-    def _advance_animation(self):
+    def hideEvent(self, event):
+        # A hidden view has nothing to animate; drop the timer so a background
+        # page can never keep the GUI thread busy.
+        self._frame_timer.stop()
+        self._animation_duration_s = 0.0
+        self._target = self._goal_target
+        super().hideEvent(event)
+
+    def _step_animation(self):
         """Interpolate the dot between the previous and the new position."""
         if self._animation_duration_s <= 0.0:
-            self._timer.stop()
             return
         elapsed = time.monotonic() - self._animation_start
         progress = min(1.0, elapsed / self._animation_duration_s)
@@ -108,48 +119,47 @@ class UwbRadarWidget(QWidget):
         if progress >= 1.0:
             self._target = self._goal_target
             self._animation_duration_s = 0.0
-            self._timer.stop()
-        self._trail.append(self._target)
-        self.update()
 
     def _apply_sample(self, display_target):
         """Move the dot smoothly toward one sample's display position.
 
         The header numbers are updated separately in :meth:`feed` from the raw
-        sample, so this method only drives the dot and trail animation.
+        sample, so this method only drives the dot animation.
         """
         previous = self._target
         self._goal_target = display_target
 
+        if not self.isVisible():
+            # Nothing to animate while the view is hidden; just track the value
+            # so the first paint after showing it is already correct.
+            self._target = display_target
+            self._animation_duration_s = 0.0
+            return
+
         jump = math.hypot(display_target[0] - previous[0],
                           display_target[1] - previous[1])
-        duration_ms = min(self.ANIM_MAX_MS,
-                          max(self.ANIM_MIN_MS, jump * self.ANIM_MS_PER_CM))
+        if jump < self.ANIM_SNAP_CM:
+            # Too small to be worth animating: land on it immediately.
+            self._target = display_target
+            self._animation_duration_s = 0.0
+            self._frame_timer.stop()
+            return
+
+        duration_ms = self.ANIM_MS
         self._start_target = previous
         self._animation_start = time.monotonic()
         self._animation_duration_s = duration_ms / 1000.0
-
-        if not self._trail or self._trail[-1] != previous:
-            self._trail.append(previous)
-        self._has_measurement = True
-        self._last_sample_time = time.monotonic()
-
-        if jump < 0.5:
-            self._target = display_target
-            self._animation_duration_s = 0.0
-            self._trail.append(display_target)
-            self._timer.stop()
-        elif not self._timer.isActive():
-            self._timer.start()
+        # Restart, not just resume: the blend starts now, so the tick must be
+        # measured from this sample rather than from the previous one.
+        self._frame_timer.start()
 
     def feed(self, text: str):
         changed = False
         for distance, is_nlos, pdoa in self._parser.feed(text):
             self._is_nlos = is_nlos
-            # The header always shows the raw sample values, never the smoothed
-            # ones: distance updates every frame, the bearing whenever the PDoA
-            # is usable, and neither depends on the dot moving.
+
             self._distance_cm = distance
+            self._pdoa_deg = pdoa
             raw_angle = pdoa_to_angle(pdoa)
             if raw_angle is not None:
                 self._azimuth_deg = raw_angle
@@ -182,18 +192,15 @@ class UwbRadarWidget(QWidget):
         self._parser.reset()
         self._angle_filter.reset()
         self._is_nlos = False
-        self._trail.clear()
-        self._trail.append(self._origin)
         self._target = self._origin
         self._goal_target = self._origin
         self._start_target = self._origin
-        self._has_measurement = False
-        self._last_sample_time = None
         self._distance_cm = 0.0
         self._azimuth_deg = 0.0
+        self._pdoa_deg = 0.0
         self._animation_start = 0.0
         self._animation_duration_s = 0.0
-        self._timer.stop()
+        self._frame_timer.stop()
         self.update()
 
     def apply_theme(self, is_light: bool):
@@ -214,81 +221,7 @@ class UwbRadarWidget(QWidget):
             else:
                 path.lineTo(point)
         return path
-
-    def _draw_pulse_rings(self, painter, center, radius):
-        """Concentric waves expanding outward from the origin.
-
-        Decorative only. There is deliberately no rotating line: a sweep line
-        reads like a bearing indicator and would confuse the target plot, so
-        the "running" impression comes from the expanding wavefronts instead.
-        """
-        if radius < 4.0:
-            return
-        base = QColor("#2f8d82") if self._is_light else QColor("#4db9aa")
-        peak = 96 if self._is_light else 130
-        painter.setBrush(Qt.NoBrush)
-        for index in range(self.PULSE_RINGS):
-            phase = (self._ring_phase + index / self.PULSE_RINGS) % 1.0
-            ring_radius = radius * phase
-            if ring_radius < 3.0:
-                continue
-            # Fade in over the first 20 % of the travel, then fade out towards
-            # the rim so a new wave can take over without a visible jump.
-            strength = min(1.0, phase * 5.0) * (1.0 - phase) ** 1.5
-            if strength <= 0.02:
-                continue
-            halo = QColor(base)
-            halo.setAlpha(int(peak * strength * 0.35))
-            painter.setPen(QPen(halo, 4.0))
-            painter.drawEllipse(center, ring_radius, ring_radius)
-            core = QColor(base)
-            core.setAlpha(int(peak * strength))
-            painter.setPen(QPen(core, 1.5))
-            painter.drawEllipse(center, ring_radius, ring_radius)
-
-    def _draw_mask(self, painter, center, radius, clip):
-        """Semi-transparent radial vignette.
-
-        Only a soft darkening towards the rim: no lines of any kind, so it can
-        never be mistaken for a scan line or a bearing indicator. The alpha is
-        kept low so trail, grid and target stay readable underneath.
-        """
-        if self._is_light:
-            edge = QColor(70, 96, 112, 26)
-        else:
-            edge = QColor(0, 6, 10, 84)
-
-        clear = QColor(edge)
-        clear.setAlpha(0)
-        gradient = QRadialGradient(center, max(radius, 1.0) * 1.12)
-        gradient.setColorAt(0.0, clear)
-        gradient.setColorAt(0.55, clear)
-        gradient.setColorAt(1.0, edge)
-
-        painter.save()
-        painter.setClipPath(clip)
-        painter.setPen(Qt.NoPen)
-        painter.fillPath(clip, QBrush(gradient))
-        painter.restore()
-
-    def paintEvent(self, _event):
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.Antialiasing)
-        if self._is_light:
-            grid = QColor("#91a4ad")
-            text = QColor("#56616b")
-            line = QColor("#3a9d91")
-            blue = QColor("#368cff")
-            gold = QColor("#e1a52e")
-            origin_color = QColor("#3d626a")
-        else:
-            grid = QColor("#6d8490")
-            text = QColor("#becbd0")
-            line = QColor("#4db9aa")
-            blue = QColor("#55a2ff")
-            gold = QColor("#f2bd52")
-            origin_color = QColor("#9eb7bd")
-
+    def _geometry(self):
         center = QPointF(self.width() / 2.0, 36.0)
         available_width = max(0.0, self.width() - 52.0)
         available_height = max(0.0, self.height() - center.y() - 12.0)
@@ -299,6 +232,36 @@ class UwbRadarWidget(QWidget):
         clip = self._polar_path(center, radius, -90, 90)
         clip.lineTo(center)
         clip.closeSubpath()
+        return center, radius, pixels_per_cm, clip
+
+    def _static_layer(self):
+        """Grid, axis labels and vignette, rendered once per size/theme.
+
+        Rebuilding five polar paths plus two gradients on every frame cost
+        ~8 ms and made the whole app sluggish while the radar was visible.
+        """
+        key = (self.width(), self.height(),
+               round(self.devicePixelRatioF(), 2), self._is_light)
+        if self._static_key == key and self._static_pixmap is not None:
+            return self._static_pixmap, self._static_geometry
+
+        center, radius, pixels_per_cm, clip = self._geometry()
+
+        if self._is_light:
+            grid = QColor("#91a4ad")
+            text = QColor("#56616b")
+        else:
+            grid = QColor("#6d8490")
+            text = QColor("#becbd0")
+
+        dpr = self.devicePixelRatioF()
+        pixmap = QPixmap(max(1, int(self.width() * dpr)),
+                         max(1, int(self.height() * dpr)))
+        pixmap.setDevicePixelRatio(dpr)
+        pixmap.fill(Qt.transparent)
+
+        painter = QPainter(pixmap)
+        painter.setRenderHint(QPainter.Antialiasing)
 
         painter.setPen(QPen(grid, 1, Qt.DashLine))
         for fraction in (0.25, 0.5, 0.75, 1.0):
@@ -316,25 +279,51 @@ class UwbRadarWidget(QWidget):
             painter.drawText(QPointF(center.x() + 7, center.y() + radius * fraction),
                              f"{self.RADAR_RANGE_CM * fraction:.0f} cm")
 
+        # Vignette goes into the static layer too: it only depends on the size.
+        if self._is_light:
+            edge = QColor(70, 96, 112, 26)
+        else:
+            edge = QColor(0, 6, 10, 84)
+        clear = QColor(edge)
+        clear.setAlpha(0)
+        gradient = QRadialGradient(center, max(radius, 1.0) * 1.12)
+        gradient.setColorAt(0.0, clear)
+        gradient.setColorAt(0.55, clear)
+        gradient.setColorAt(1.0, edge)
+        painter.setPen(Qt.NoPen)
+        painter.fillPath(clip, QBrush(gradient))
+
+        painter.end()
+
+        self._static_pixmap = pixmap
+        self._static_key = key
+        self._static_geometry = (center, radius, pixels_per_cm, clip)
+        return pixmap, self._static_geometry
+
+    def paintEvent(self, _event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        if self._is_light:
+            line = QColor("#3a9d91")
+            blue = QColor("#368cff")
+            gold = QColor("#e1a52e")
+            origin_color = QColor("#3d626a")
+        else:
+            line = QColor("#4db9aa")
+            blue = QColor("#55a2ff")
+            gold = QColor("#f2bd52")
+            origin_color = QColor("#9eb7bd")
+
+        static, (center, _radius, pixels_per_cm, clip) = self._static_layer()
+        painter.drawPixmap(0, 0, static)
+
         painter.save()
         painter.setClipPath(clip)
-        self._draw_pulse_rings(painter, center, radius)
         to_point = lambda p: QPointF(
             center.x() + p[0] * pixels_per_cm,
             center.y() + p[1] * pixels_per_cm,
         )
         target = to_point(self._target)
-        target_radius = math.hypot(*self._target)
-        if len(self._trail) > 1:
-            points = list(self._trail)
-            for index, (first, second) in enumerate(zip(points, points[1:])):
-                # Never paint a history segment that reaches past the live dot.
-                if (math.hypot(*first) > target_radius + 0.5 or
-                        math.hypot(*second) > target_radius + 0.5):
-                    continue
-                alpha = int(25 + 135 * (index + 1) / len(points))
-                painter.setPen(QPen(QColor(line.red(), line.green(), line.blue(), alpha), 2))
-                painter.drawLine(to_point(first), to_point(second))
 
         # Origin marker stays visible underneath the initial target.
         painter.setPen(QPen(origin_color, 1.5))
@@ -344,23 +333,19 @@ class UwbRadarWidget(QWidget):
         # Radial line and dot share the exact same end point.
         painter.setPen(QPen(line, 2))
         painter.drawLine(center, target)
-
-        # Overlay last so the sweep and grid fade into depth while the target
-        # dot and its halo (painted after) stay crisp.
         painter.restore()
-        self._draw_mask(painter, center, radius, clip)
 
         # The halo is painted outside the polar clip so it stays a full ring,
-        # including when the target is sitting on the origin.
-        pulse = 9.0 + 4.0 * (0.5 + 0.5 * math.sin(self._pulse_phase * math.tau))
+        # including when the target is sitting on the origin. It is static: a
+        # breathing halo would need a permanent repaint loop again.
         halo = QColor(gold)
         halo.setAlpha(190)
         painter.setBrush(Qt.NoBrush)
         painter.setPen(QPen(halo, 2.0))
-        painter.drawEllipse(target, pulse, pulse)
+        painter.drawEllipse(target, 9, 9)
         halo.setAlpha(110)
         painter.setPen(QPen(halo, 1.5))
-        painter.drawEllipse(target, pulse + 5, pulse + 5)
+        painter.drawEllipse(target, 14, 14)
 
         painter.setPen(QPen(blue, 1.2))
         painter.setBrush(blue)
@@ -369,24 +354,47 @@ class UwbRadarWidget(QWidget):
         painter.setBrush(QColor("#ffffff"))
         painter.drawEllipse(target, 2, 2)
 
-        # Draw distance and azimuth at the top center in large bold blue text
-        if self._target is not None:
-            painter.setPen(QPen(blue, 1))
-            font = painter.font()
-            font.setPointSize(16)
-            font.setBold(True)
-            painter.setFont(font)
 
-            data_text = f"{self._distance_cm:.0f} cm   {self._azimuth_deg:.1f}°"
-            if self._is_nlos:
-                data_text += "   NLoS"
-            metrics = painter.fontMetrics()
-            text_width = metrics.horizontalAdvance(data_text)
-            x = (self.width() - text_width) / 2.0
-            y = 15
-            painter.drawText(int(x), int(y), data_text)
+        painter.setPen(QPen(blue, 1))
+        data_text = "{} cm {}°  {}".format(
+            _fixed(self._distance_cm, 5, 0),
+            _fixed(self._azimuth_deg, 6, 1, sign=True),
+            "NLoS" if self._is_nlos else "LoS ",
+        )
+        header_font, text_width = self._header_font_metrics()
+        painter.setFont(header_font)
+        painter.drawText(int(max(0, (self.width() - text_width) / 2.0)), 15,
+                         data_text)
 
         painter.end()
+
+    def _header_font_metrics(self):
+        """Monospace header font and the advance of the template, cached.
+
+        The font only depends on the widget width and the inherited font, so
+        measuring it again on every repaint is wasted work.
+        """
+        key = (self.width(), self.font().toString())
+        if key == self._header_font_key and self._header_font is not None:
+            return self._header_font, self._header_width
+
+        font = QFont(self.font())
+        font.setFamilies(["Consolas", "DejaVu Sans Mono", "Courier New",
+                          "monospace"])
+        font.setStyleHint(QFont.Monospace)
+        font.setBold(True)
+        width = 0
+        # Shrink only when the widget is genuinely too narrow for the full line.
+        for point_size in (15, 13, 11, 9):
+            font.setPointSize(point_size)
+            width = QFontMetrics(font).horizontalAdvance(_HEADER_TEMPLATE)
+            if width <= self.width() - 8:
+                break
+
+        self._header_font = font
+        self._header_width = width
+        self._header_font_key = key
+        return font, width
 
 
 class UwbRadarPanel(QWidget):
