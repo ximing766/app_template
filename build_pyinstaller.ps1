@@ -198,7 +198,14 @@ try {
         '--workpath', (Join-Path $Root 'build')
         '--specpath', (Join-Path $Root 'build')
         '--log-level', 'WARN'
+        # matplotlib backend: only the Qt/Agg bridge is needed; --collect-data
+        # would pull in the full ~100 MB data tree.  These hidden imports cover
+        # everything pdoa_plot.py and live_plot.py actually import at runtime.
         '--hidden-import', 'matplotlib.backends.backend_qtagg'
+        '--hidden-import', 'matplotlib.backends.backend_agg'
+        '--hidden-import', 'matplotlib.figure'
+        '--hidden-import', 'matplotlib.axes'
+        '--hidden-import', 'matplotlib.pyplot'
         '--collect-data', 'matplotlib'
     )
     if ($Mode -eq 'onefile') { $pyiArgs += '--onefile' } else { $pyiArgs += '--onedir' }

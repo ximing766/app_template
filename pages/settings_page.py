@@ -205,7 +205,7 @@ class SettingsPage(BasePage):
         QApplication.quit()
 
     def show_about_dialog(self):
-        self.show_confirmation_dialog("About", f"Application Template\nVersion {APP_VERSION}\nAuthor: @Qilang²\nCopyright © 2024 | MIT License")
+        self.show_confirmation_dialog("About", f"UWB Demo\nVersion {APP_VERSION}\n Ofilm\nCopyright © 2026 | MIT License")
 
     def __str__(self):
         return f"SettingsPage(id='{self.page_id}')"

@@ -230,7 +230,7 @@ class BoardCard(QFrame):
 
         self.port_combo.blockSignals(True)
         self.port_combo.clear()
-        self.port_combo.addItem("\u2014 select port \u2014", "")
+        self.port_combo.addItem("Select port", "")
         for device in sorted(devices, key=_port_sort_key):
             self.port_combo.addItem(device, device)
             idx = self.port_combo.count() - 1
@@ -444,7 +444,7 @@ class SerialPage(BasePage):
         layout.addWidget(self._title)
         layout.addStretch()
 
-        self.config_btn = QPushButton("Config")
+        self.config_btn = QPushButton("Wired")
         self.config_btn.setFixedWidth(90)
         self.config_btn.setMinimumHeight(32)
         self.config_btn.setCursor(Qt.PointingHandCursor)
@@ -455,13 +455,24 @@ class SerialPage(BasePage):
         self.config_btn.clicked.connect(self._on_config_clicked)
         layout.addWidget(self.config_btn)
 
+        self.wireless_btn = QPushButton("Wireless")
+        self.wireless_btn.setFixedWidth(90)
+        self.wireless_btn.setMinimumHeight(32)
+        self.wireless_btn.setCursor(Qt.PointingHandCursor)
+        self.wireless_btn.setToolTip(
+            "One-click setup (wireless responder): Initiator PnP only, "
+            "then open the Initiator log and switch to the Radar view"
+        )
+        self.wireless_btn.clicked.connect(self._on_wireless_clicked)
+        layout.addWidget(self.wireless_btn)
+
         self.collapse_btn = QPushButton("\u25b2")
         self.collapse_btn.setFixedWidth(40)
         self.collapse_btn.setMinimumHeight(32)
         self.collapse_btn.setCursor(Qt.PointingHandCursor)
         self.collapse_btn.setToolTip("Collapse / expand board configuration")
         self.collapse_btn.clicked.connect(self._toggle_config)
-        layout.addWidget(self.collapse_btn)
+        
 
         self.help_btn = QPushButton("Help")
         self.help_btn.setFixedWidth(70)
@@ -469,7 +480,9 @@ class SerialPage(BasePage):
         self.help_btn.setCursor(Qt.PointingHandCursor)
         self.help_btn.setToolTip("Open the UWB ranging quick guide")
         self.help_btn.clicked.connect(self._show_help)
+
         layout.addWidget(self.help_btn)
+        layout.addWidget(self.collapse_btn)
 
         # View mode selector: three radio buttons acting as a segmented control
         self.view_group = QButtonGroup(self)
@@ -713,16 +726,20 @@ class SerialPage(BasePage):
         browser.setOpenExternalLinks(False)
         browser.setHtml(
             "<h3>UWB Ranging Quick Guide</h3>"
-            "<p><b>1. Select a port</b><br>Choose the board COM port and baud rate. "
+            "<p><b>1. Select a port</b><br>Choose the board COM port and baud rate(460800). "
             "Keep the two boards on different ports.</p>"
             "<p><b>2. PnP</b><br>Configures the board and starts ranging. The console "
             "closes automatically after setup; the board keeps ranging.</p>"
             "<p><b>3. Open</b><br>Only listens to the selected port and displays incoming "
-            "log data. It sends no UCI command.</p>"
-            "<p><b>4. View selector</b><br>Choose <b>Log</b>, <b>Radar</b> or <b>PDoA</b>. "
-            "<p><b>5. Controls</b><br><b>Clear</b> resets the active view and "
-            "<b>Auto</b> follows new log lines. Enable <b>Viki</b> when decoded "
-            "UCI output is needed. Use the arrow button to collapse the board controls.</p>"
+            "log data.</p>"
+            "<p><b>4. View selector</b><br>Choose <b>Log</b>, <b>Radar</b> or <b>PDoA</b>.</p>"
+            "<p><b>5. Quick start</b><br>"
+            "<b>Wired</b> — PnP both Initiator and Responder, then open the Initiator log.<br>"
+            "<b>Wireless</b> — PnP Initiator only (Responder is a wireless device).<br>"
+            "<b>Clear</b> — resets the active view.<br>"
+            "<b>Auto</b> — keeps the log pinned to the newest line.<br>"
+            "<b>Viki</b> — decodes raw UCI traffic (required for Radar and PDoA views).<br>"
+            "<b>▲ / ▼</b> — collapses or expands the board configuration panel.</p>"
         )
         layout.addWidget(browser, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.Close, parent=dialog)
@@ -953,11 +970,7 @@ class SerialPage(BasePage):
 
     @Slot()
     def _on_config_clicked(self):
-        """One-click setup: PnP both boards, open the Initiator, show Radar.
-
-        The PnP script configures the board, starts ranging and exits on its
-        own, so each PnP step is complete when its ``stopped`` signal fires.
-        """
+        """One-click setup: PnP both boards, open the Initiator, show Radar."""
         if self._config_running:
             return
         if self._mode["initiator"] or self._mode["responder"]:
@@ -988,6 +1001,39 @@ class SerialPage(BasePage):
             ("initiator", "monitor"),
         ]
         self.config_btn.setEnabled(False)
+        self.wireless_btn.setEnabled(False)
+        self._advance_config_seq()
+
+    @Slot()
+    def _on_wireless_clicked(self):
+        """One-click setup (wireless responder): Initiator PnP only, then open log.
+
+        The Responder is a wireless device (e.g. Android app) that is already
+        ranging on its own; only the Initiator needs to be configured via PnP.
+        """
+        if self._config_running:
+            return
+        if self._mode["initiator"]:
+            self.show_warning(
+                "Config", "A board session is already running - stop it first."
+            )
+            return
+
+        ini = self._cards["initiator"]
+        ini_port = ini.current_port()
+        if not ini_port:
+            self.show_warning(
+                "Config", "Select a serial port for the Initiator first."
+            )
+            return
+
+        self._config_running = True
+        self._config_seq = [
+            ("initiator", "range"),
+            ("initiator", "monitor"),
+        ]
+        self.config_btn.setEnabled(False)
+        self.wireless_btn.setEnabled(False)
         self._advance_config_seq()
 
     def _advance_config_seq(self):
@@ -1014,12 +1060,14 @@ class SerialPage(BasePage):
         self._config_running = False
         self._config_seq = []
         self.config_btn.setEnabled(True)
+        self.wireless_btn.setEnabled(True)
         self._show_radar_view()
 
     def _abort_config_seq(self):
         self._config_running = False
         self._config_seq = []
         self.config_btn.setEnabled(True)
+        self.wireless_btn.setEnabled(True)
 
     @Slot()
     def _toggle_config(self):
