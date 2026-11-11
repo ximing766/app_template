@@ -251,13 +251,8 @@ class SerialPage(BasePage):
         self._rows_layout.setSpacing(8)
         rows_layout.addLayout(self._rows_layout)
 
-        self._empty_hint = QLabel(
-            "No serial ports detected.\n"
-            "Connect a device — the list refreshes automatically."
-        )
-        self._empty_hint.setAlignment(Qt.AlignCenter)
-        self._empty_hint.setMinimumHeight(100)
-        rows_layout.addWidget(self._empty_hint)
+        self._placeholder_row = self._build_placeholder_row()
+        rows_layout.addWidget(self._placeholder_row)
 
         self._summary = QLabel("")
         self._summary.setStyleSheet("font-size: 11px; background: transparent;")
@@ -265,10 +260,55 @@ class SerialPage(BasePage):
 
         rows_layout.addStretch()
         scroll.setWidget(rows_content)
-        container.addWidget(scroll, 1)
+        self._scroll = scroll
+        self._scroll.setMaximumHeight(68 + 30)  # initial: 1 placeholder row
+        container.addWidget(scroll, 0)
 
-        container.addWidget(self._build_console(), 0)
+        container.addWidget(self._build_console(), 1)
         self.layout.addLayout(container)
+
+    def _build_placeholder_row(self) -> QWidget:
+        """A row-shaped placeholder shown when no ports are detected."""
+        row = QFrame()
+        row.setObjectName("serial_placeholder_row")
+        row.setFrameShape(QFrame.NoFrame)
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(16, 12, 16, 12)
+        layout.setSpacing(12)
+
+        dot = QLabel("●")
+        dot.setFixedWidth(14)
+        dot.setAlignment(Qt.AlignCenter)
+        dot.setStyleSheet(f"color: {STATUS_COLORS[False]['off']}; background: transparent;")
+        layout.addWidget(dot)
+
+        text_layout = QVBoxLayout()
+        text_layout.setContentsMargins(0, 0, 0, 0)
+        text_layout.setSpacing(2)
+
+        name = QLabel("No ports detected")
+        name.setStyleSheet("font-size: 14px; font-weight: 600; background: transparent;")
+        text_layout.addWidget(name)
+
+        desc = QLabel("Connect a device — the list refreshes automatically.")
+        desc.setStyleSheet("font-size: 11px; background: transparent;")
+        text_layout.addWidget(desc)
+
+        layout.addLayout(text_layout, 1)
+
+        dummy_baud = QComboBox()
+        dummy_baud.setFixedWidth(110)
+        dummy_baud.setMinimumHeight(32)
+        dummy_baud.setEnabled(False)
+        layout.addWidget(dummy_baud)
+
+        dummy_btn = QPushButton("Connect")
+        dummy_btn.setFixedWidth(110)
+        dummy_btn.setMinimumHeight(32)
+        dummy_btn.setEnabled(False)
+        layout.addWidget(dummy_btn)
+
+        return row
 
     def _build_header(self) -> QWidget:
         header = QWidget()
@@ -326,7 +366,6 @@ class SerialPage(BasePage):
         self._console.setObjectName("serial_console")
         self._console.setReadOnly(True)
         self._console.setMaximumBlockCount(MAX_LOG_BLOCKS)
-        self._console.setMinimumHeight(150)
         self._console.setFrameShape(QFrame.NoFrame)
         self._console.setPlaceholderText("Connect a port to see its traffic here.")
         card_layout.addWidget(self._console)
@@ -337,10 +376,21 @@ class SerialPage(BasePage):
         super().apply_base_style(theme_name)
         is_light = theme_name.lower() == "light"
         colors = CARD_COLORS[is_light]
-        if hasattr(self, "_empty_hint"):
-            self._empty_hint.setStyleSheet(
-                f"font-size: 12px; color: {colors['muted']}; background: transparent;"
+        if hasattr(self, "_placeholder_row"):
+            self._placeholder_row.setStyleSheet(
+                f"#serial_placeholder_row {{ background-color: {colors['bg']}; "
+                f"border: 1px solid {colors['border']}; border-radius: 10px; }}"
             )
+            dot = self._placeholder_row.findChild(QLabel)
+            if dot is not None:
+                dot.setStyleSheet(
+                    f"color: {STATUS_COLORS[is_light]['off']}; background: transparent;"
+                )
+            desc = self._placeholder_row.findChildren(QLabel)
+            if len(desc) > 1:
+                desc[1].setStyleSheet(
+                    f"font-size: 11px; color: {colors['muted']}; background: transparent;"
+                )
         if hasattr(self, "_summary"):
             self._summary.setStyleSheet(
                 f"font-size: 11px; color: {colors['muted']}; background: transparent;"
@@ -429,7 +479,10 @@ class SerialPage(BasePage):
             self._rows_layout.addWidget(self._rows[name])
 
     def _update_empty_state(self):
-        self._empty_hint.setVisible(not self._rows)
+        self._placeholder_row.setVisible(not self._rows)
+        row_count = max(1, len(self._rows))  # placeholder counts as 1
+        # each row ≈ 68px (12+12 margins + ~44 content), summary 20px, header gap 10px
+        self._scroll.setMaximumHeight(row_count * 68 + 30)
         if self._rows:
             self._summary.setText(
                 f"{len(self._open_ports)} connected · {len(self._rows)} detected"
