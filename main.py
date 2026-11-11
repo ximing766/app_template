@@ -14,6 +14,7 @@ from user_mag import UserManager, LoginController, UserManagementPage
 from database.database_manager import DatabaseManager
 from pages.home_page import HomePage
 from pages.serial_page import SerialPage
+from pages.pressure_page import PressurePage
 from serial_comm.serial_manager import SerialManager
 from core.constants import APP_NAME, APP_VERSION
 
@@ -83,6 +84,11 @@ def main():
         main_window.page_manager.register_page(
             "serial", "Serial", SerialPage,
             icon="icon_signal.svg", tooltip="Serial Port Management", order=20
+        )
+
+        main_window.page_manager.register_page(
+            "pressure", "Pressure", PressurePage,
+            icon="icon_widgets.svg", tooltip="Pressure Monitor", order=30
         )
 
         # main_window.page_manager.register_page(
