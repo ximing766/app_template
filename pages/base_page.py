@@ -11,7 +11,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QMessageBox, QSplitter, QLabel,
-    QPushButton, QFrame, QGraphicsOpacityEffect,
+    QPushButton, QFrame, QGraphicsOpacityEffect, QComboBox,
 )
 from PySide6.QtGui import (
     QFont, QColor, QIcon, QPainter, QPixmap, QPainterPath, QPen,
@@ -495,7 +495,7 @@ class BasePage(QWidget):
             font-size: {font_size}pt;
         }}
         QComboBox QAbstractItemView {{
-            background-color: {colors['bg_btn']};
+            background-color: {'#f5f7fb' if is_light else '#262c36'};
             color: {colors['text']};
             border: 1px solid {colors['border_input']};
             border-radius: 4px;
@@ -504,9 +504,22 @@ class BasePage(QWidget):
             selection-background-color: {colors['accent']};
             selection-color: {colors['text_on_accent']};
         }}
+        /* The popup is a separate top-level view: only ::item rules override the
+           native Windows highlight, `selection-background-color` alone does not. */
         QComboBox QAbstractItemView::item {{
             min-height: 20px;
             padding: 3px 8px;
+            border-radius: 3px;
+            background: transparent;
+            color: {colors['text']};
+        }}
+        QComboBox QAbstractItemView::item:hover {{
+            background-color: {colors['bg_btn_hover']};
+            color: {colors['text']};
+        }}
+        QComboBox QAbstractItemView::item:selected {{
+            background-color: {colors['accent']};
+            color: {colors['text_on_accent']};
         }}
 
         /* QGroupBox */
@@ -652,15 +665,15 @@ class BasePage(QWidget):
         QProgressBar {{
             background-color: {colors['slider_groove']};
             border: none;
-            border-radius: 5px;
-            min-height: 10px;
-            max-height: 10px;
+            border-radius: 3px;
+            min-height: 6px;
+            max-height: 6px;
             text-align: center;
             color: transparent;
         }}
         QProgressBar::chunk {{
             background-color: {colors['accent2']};
-            border-radius: 5px;
+            border-radius: 3px;
         }}
 
         /* Scroll areas stay transparent so the window background reads through */
@@ -741,10 +754,62 @@ class BasePage(QWidget):
         }}
         """
         self.setStyleSheet(base_qss)
-        
+
         # Ensure child splitters inherit this style
         for splitter in self.findChildren(QSplitter):
             splitter.setStyleSheet(base_qss)
+
+        # The QComboBox popup is a separate top-level window; the page's
+        # inherited stylesheet cannot reach it.  Stamp each combo's view()
+        # directly so the dropdown colours match the rest of the page.
+        popup_bg = '#f5f7fb' if is_light else '#262c36'
+        combo_popup_qss = f"""
+        QAbstractItemView {{
+            background-color: {popup_bg};
+            color: {colors['text']};
+            border: 1px solid {colors['border_input']};
+            border-radius: 4px;
+            padding: 2px;
+            outline: 0;
+            selection-background-color: {colors['accent']};
+            selection-color: {colors['text_on_accent']};
+            font-family: "{font_family}";
+            font-size: {font_size}pt;
+        }}
+        QAbstractItemView::item {{
+            min-height: 22px;
+            padding: 3px 8px;
+            border-radius: 3px;
+            background: transparent;
+            color: {colors['text']};
+        }}
+        QAbstractItemView::item:hover {{
+            background-color: {colors['bg_btn_hover']};
+            color: {colors['text']};
+        }}
+        QAbstractItemView::item:selected {{
+            background-color: {colors['accent']};
+            color: {colors['text_on_accent']};
+        }}
+        QScrollBar:vertical {{
+            background: {colors['bg_scrollbar']};
+            width: 8px;
+            margin: 0px;
+            border-radius: 4px;
+        }}
+        QScrollBar::handle:vertical {{
+            background: {colors['bg_scrollbar_handle']};
+            min-height: 20px;
+            border-radius: 4px;
+            margin: 1px;
+        }}
+        QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
+            height: 0px;
+            background: none;
+        }}
+        """
+        for combo in self.findChildren(QComboBox):
+            combo.view().setStyleSheet(combo_popup_qss)
 
     def apply_table_styling(self, table_widget):
         """Apply the shared theme styling to a table without overriding app fonts."""

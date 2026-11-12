@@ -1,7 +1,9 @@
 # -*- coding: utf-8 -*-
 # Copyright (C) 2025  Qilang² <ximing766@gmail.com>
 
-from PySide6.QtCore import Qt
+import math
+
+from PySide6.QtCore import Qt, QTimer
 from PySide6.QtWidgets import (
     QVBoxLayout, QHBoxLayout, QGridLayout, QLabel, QFrame, QPushButton,
     QLineEdit, QTextEdit, QComboBox, QCheckBox, QRadioButton, QSlider,
@@ -13,16 +15,27 @@ from PySide6.QtGui import QIcon
 
 from .base_page import BasePage
 from core.constants import APP_NAME, APP_VERSION
+from plotting.chart_widget import ScrollingChartWidget
+from plotting.live_plot import LivePlotWidget
 
 
 class HomePage(BasePage):
     """组件展示页面 - 展示所有常用 PySide6 控件"""
 
+    # curve colours — same accent palette as the rest of the app
+    _CHART_COLORS = ["#568af2", "#4ec9b0", "#f9826c"]
+    _CHART_LABELS = ["Temperature (°C)", "Voltage (V)", "Current (mA)"]
+    _CHART_KEYS   = ["ch1", "ch2", "ch3"]
+    _CHART_WINDOW = 250
+
     def __init__(self, parent=None):
-        # 在调用父类 __init__ 之前初始化实例变量
-        # 因为父类会立即调用 init_ui() -> init_content()
         self._scroll = None
         self._container = None
+        self._chart_timer = None
+        self._chart_x = 0
+        self._chart_widget: ScrollingChartWidget | None = None
+        self._live_plot: LivePlotWidget | None = None
+        self._chart_running = True
         super().__init__("home", parent)
 
     def init_content(self):
@@ -47,8 +60,9 @@ class HomePage(BasePage):
         main_layout.addWidget(self._create_slider_group())
         main_layout.addWidget(self._create_display_group())
         main_layout.addWidget(self._create_table_group())
+        main_layout.addWidget(self._create_chart_group(), 1)   # stretch=1 → fills remaining space
         
-        main_layout.addStretch()
+        # no addStretch here — chart group takes the slack
         
         self._scroll.setWidget(self._container)
         self.layout.addWidget(self._scroll)
@@ -299,11 +313,13 @@ class HomePage(BasePage):
         progress1.setRange(0, 100)
         progress1.setValue(65)
         progress1.setFormat("%p%")
+        progress1.setFixedHeight(8)
         progress_layout.addWidget(progress1)
         
         progress2 = QProgressBar()
         progress2.setRange(0, 0)  # 忙碌模式
         progress2.setTextVisible(False)
+        progress2.setFixedHeight(8)
         progress_layout.addWidget(progress2)
         
         layout.addLayout(progress_layout, row, 1)
@@ -346,9 +362,101 @@ class HomePage(BasePage):
     def _show_message(self, message: str):
         """显示状态消息（在控制台输出，避免过多弹窗）"""
         pass
-        # 使用 UTF-8 编码输出，避免 Windows 控制台乱码
-        # try:
-        #     print(f"[HomePage] {message}", flush=True)
-        # except UnicodeEncodeError:
-        #     # 如果控制台不支持 UTF-8，使用 ASCII 安全输出
-        #     print(f"[HomePage] {message.encode('ascii', 'ignore').decode('ascii')}", flush=True)
+
+    # ------------------------------------------------------------------
+    # Chart group — ScrollingChartWidget + LivePlotWidget side by side
+    # ------------------------------------------------------------------
+
+    def _create_chart_group(self) -> QWidget:
+        from PySide6.QtWidgets import QSizePolicy
+
+        group = QGroupBox("实时曲线图对比 (matplotlib ScrollingChart  vs  pyqtgraph LivePlot)")
+        group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        outer = QVBoxLayout(group)
+        outer.setContentsMargins(8, 8, 8, 8)
+        outer.setSpacing(8)
+
+        is_light = self._get_current_theme().lower() == "light"
+
+        # row of two charts
+        charts_row = QHBoxLayout()
+        charts_row.setSpacing(10)
+
+        # Left: matplotlib-based scrolling chart
+        left_box = QGroupBox("ScrollingChartWidget (matplotlib)")
+        left_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        left_layout = QVBoxLayout(left_box)
+        left_layout.setContentsMargins(4, 4, 4, 4)
+        self._chart_widget = ScrollingChartWidget(
+            keys=self._CHART_KEYS,
+            labels=self._CHART_LABELS,
+            colors=self._CHART_COLORS,
+            window=self._CHART_WINDOW,
+            parent=self,
+        )
+        self._chart_widget.apply_theme(is_light)
+        left_layout.addWidget(self._chart_widget)
+        charts_row.addWidget(left_box, 1)
+
+        # Right: pyqtgraph-based live plot
+        right_box = QGroupBox("LivePlotWidget (pyqtgraph)")
+        right_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        right_layout = QVBoxLayout(right_box)
+        right_layout.setContentsMargins(4, 4, 4, 4)
+        self._live_plot = LivePlotWidget(
+            title="",
+            x_label="Sample",
+            y_label="Value",
+            parent=self,
+        )
+        self._live_plot.add_curve("ch1", name="Temperature (°C)", color=self._CHART_COLORS[0])
+        self._live_plot.add_curve("ch2", name="Voltage (V)",       color=self._CHART_COLORS[1])
+        self._live_plot.add_curve("ch3", name="Current (mA)",      color=self._CHART_COLORS[2])
+        self._live_plot.apply_theme(is_light)
+        right_layout.addWidget(self._live_plot)
+        charts_row.addWidget(right_box, 1)
+
+        outer.addLayout(charts_row, 1)
+
+        self._chart_timer = QTimer(self)
+        self._chart_timer.setInterval(50)
+        self._chart_timer.timeout.connect(self._tick_chart)
+        self._chart_timer.start()
+
+        return group
+
+    def _tick_chart(self):
+        t = self._chart_x * 0.05
+        v1 = 25.0  + 4.0  * math.sin(t * 0.4) + 0.5 * math.sin(t * 2.1)
+        v2 =  3.3  + 0.15 * math.sin(t * 0.9 + 1.0)
+        v3 = 120.0 + 30.0 * math.sin(t * 0.6 + 0.5) + 5.0 * math.cos(t * 3.0)
+
+        self._chart_widget.append("ch1", v1)
+        self._chart_widget.append("ch2", v2)
+        self._chart_widget.append("ch3", v3)
+        self._chart_widget.push()
+
+        if self._live_plot is not None:
+            self._live_plot.append("ch1", v1)
+            self._live_plot.append("ch2", v2)
+            self._live_plot.append("ch3", v3)
+
+        self._chart_x += 1
+
+    def apply_base_style(self, theme_name: str = "dark"):
+        super().apply_base_style(theme_name)
+        is_light = theme_name.lower() == "light"
+        if self._chart_widget is not None:
+            self._chart_widget.apply_theme(is_light=is_light)
+        if self._live_plot is not None:
+            self._live_plot.apply_theme(is_light=is_light)
+
+    def hideEvent(self, event):
+        super().hideEvent(event)
+        if self._chart_timer is not None:
+            self._chart_timer.stop()
+
+    def showEvent(self, event):
+        super().showEvent(event)
+        if self._chart_timer is not None and self._chart_running:
+            self._chart_timer.start()

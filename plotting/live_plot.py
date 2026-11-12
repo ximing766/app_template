@@ -100,6 +100,9 @@ class LivePlotWidget(QWidget):
                 self._plot.setTitle(title, color=PLOT_COLORS[False]["text"])
             self._plot.getPlotItem().setDownsampling(auto=True, mode="peak")
             self._plot.getPlotItem().setClipToView(True)
+            # Show legend so multi-curve charts are readable
+            self._plot.addLegend(offset=(10, 10))
+            self.setMinimumHeight(280)
             layout.addWidget(self._plot)
 
         self.apply_theme(False)
@@ -177,10 +180,24 @@ class LivePlotWidget(QWidget):
             return
 
         axis_color = colors["axis"]
+        plot_item = self._plot.getPlotItem()
         for name in ("left", "bottom"):
-            axis = self._plot.getPlotItem().getAxis(name)
+            axis = plot_item.getAxis(name)
             axis.setPen(pg.mkPen(axis_color))
             axis.setTextPen(pg.mkPen(axis_color))
+
+        # Update title color when a title was set
+        title_label = plot_item.titleLabel
+        if title_label is not None and title_label.text:
+            title_label.setText(title_label.text, color=colors["text"])
+
+        # Update legend label colors
+        legend = plot_item.legend
+        if legend is not None:
+            for sample, label in legend.items:
+                label.setAttr("color", colors["text"])
+                label.update()
+
         self._plot.getPlotItem().getViewBox().setBackgroundColor(None)
 
     def set_y_range(self, lower: Optional[float], upper: Optional[float]):

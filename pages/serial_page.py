@@ -299,6 +299,7 @@ class SerialPage(BasePage):
         dummy_baud = QComboBox()
         dummy_baud.setFixedWidth(110)
         dummy_baud.setMinimumHeight(32)
+        dummy_baud.addItem("Port")
         dummy_baud.setEnabled(False)
         layout.addWidget(dummy_baud)
 
