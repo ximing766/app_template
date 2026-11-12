@@ -223,7 +223,8 @@ class PressureHeatmap(QWidget):
 
     def __init__(self, is_light: bool = False, parent=None):
         super().__init__(parent)
-        self._values = [0, 0, 0, 0]
+        # ADC_MAX = no pressure, so an idle sensor reads 0%
+        self._values = [ADC_MAX] * 4
         self._is_light = is_light
         self.setMinimumSize(180, 4 * self.ROW_H + 3 * self.ROW_GAP + 2 * self.PAD_Y + 20)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
@@ -263,10 +264,10 @@ class PressureHeatmap(QWidget):
 
         # Fixed item heights — tightly packed, vertically centred as a block
         CH_H    = 15   # channel name
-        BADGE_H = 14   # status badge
-        VAL_H   = 14   # ADC value
-        GAP_I   =  4
-        BLOCK_H = CH_H + GAP_I + BADGE_H + GAP_I + VAL_H
+        VAL_H   = 13   # ADC value
+        BADGE_H = 13   # status line
+        GAP_I   =  3
+        BLOCK_H = CH_H + GAP_I + VAL_H + GAP_I + BADGE_H
 
         font_fam = p.font().family()
 
@@ -283,42 +284,46 @@ class PressureHeatmap(QWidget):
             row_path.addRoundedRect(row_rect, 8, 8)
             p.fillPath(row_path, row_bg)
             p.setPen(QPen(row_border, 0.8))
+            # NoBrush: drawPath() fills closed paths with the current brush,
+            # and the previous row's status dot left a coloured brush set.
+            p.setBrush(Qt.NoBrush)
             p.drawPath(row_path)
 
             ix = px + 8
             iy = ry + (row_h - BLOCK_H) / 2   # vertically centre the block
 
-            # CH name — largest, primary colour
-            font_ch = QFont(font_fam, 10, QFont.Bold)
+            ch_col  = QColor(CH_COLORS[idx])
+            _, badge_lbl, dot_hex = _LEVEL_META[lv]
+            stat_col = QColor(dot_hex)
+
+            # 1. Channel name — 9pt, channel colour
+            font_ch = QFont(font_fam, 9, QFont.Bold)
             p.setFont(font_ch)
-            p.setPen(text_primary)
+            p.setPen(ch_col)
             p.drawText(QRectF(ix, iy, info_w, CH_H),
                        Qt.AlignVCenter | Qt.AlignLeft, CH_NAMES[idx])
 
-            # Status badge — smallest, tight pill
-            _, badge_lbl, dot_hex = _LEVEL_META[lv]
-            badge_color = QColor(dot_hex)
-            badge_bg    = QColor(badge_color)
-            badge_bg.setAlpha(45 if lv == 0 else 120)
-            badge_y    = iy + CH_H + GAP_I
-            badge_rect = QRectF(ix, badge_y, info_w - 8, BADGE_H)
-            badge_path = QPainterPath()
-            badge_path.addRoundedRect(badge_rect, 3, 3)
-            p.fillPath(badge_path, badge_bg)
-            font_badge = QFont(font_fam, 6, QFont.Bold)
-            p.setFont(font_badge)
-            p.setPen(badge_color if lv > 0 else text_muted)
-            p.drawText(badge_rect, Qt.AlignCenter, badge_lbl)
-
-            # ADC value — medium, muted channel colour so it doesn't compete with CH name
-            ch_col = QColor(CH_COLORS[idx])
-            ch_col.setAlpha(190)
-            font_val = QFont(font_fam, 8)   # same weight as badge, slightly larger
+            # 2. ADC value — 8pt, channel colour
+            val_y = iy + CH_H + GAP_I
+            font_val = QFont("Consolas", 8)
+            font_val.setStyleHint(QFont.Monospace)
             p.setFont(font_val)
             p.setPen(ch_col)
-            val_y = badge_y + BADGE_H + GAP_I
             p.drawText(QRectF(ix, val_y, info_w, VAL_H),
                        Qt.AlignVCenter | Qt.AlignLeft, str(val))
+
+            # 3. Status — 8pt, status colour, preceded by a matching dot
+            stat_y = val_y + VAL_H + GAP_I
+            p.setPen(Qt.NoPen)
+            p.setBrush(stat_col)
+            cy_dot = stat_y + BADGE_H / 2
+            p.drawEllipse(QPointF(ix + 3, cy_dot), 2.5, 2.5)
+
+            font_stat = QFont(font_fam, 8)
+            p.setFont(font_stat)
+            p.setPen(stat_col if lv > 0 else text_muted)
+            p.drawText(QRectF(ix + 10, stat_y, info_w - 10, BADGE_H),
+                       Qt.AlignVCenter | Qt.AlignLeft, badge_lbl)
 
             # Pressure bar — vertically centred
             cy    = ry + row_h / 2
@@ -518,11 +523,13 @@ class PressureCurve(QWidget):
                 else:
                     path.lineTo(px_, py_)
 
-            # Main line only — no glow to avoid area fill between close curves
+            # Main line only — NoBrush is required: a leftover brush from the
+            # previous endpoint dot would implicitly close and fill this path.
             main_pen = QPen(color, 1.8)
             main_pen.setCapStyle(Qt.RoundCap)
             main_pen.setJoinStyle(Qt.RoundJoin)
             p.setPen(main_pen)
+            p.setBrush(Qt.NoBrush)
             p.drawPath(path)
 
             # Endpoint dot at rightmost point
@@ -702,7 +709,7 @@ class PressurePage(BasePage):
 
     def __init__(self, parent=None):
         self._reader: "PressureReader | None" = None
-        self._last_values = [0, 0, 0, 0]
+        self._last_values = [ADC_MAX] * 4
         self._port_signature = None
         self._view_mode = "log"
         self._config_collapsed = False
@@ -1021,6 +1028,7 @@ class PressurePage(BasePage):
         self._reader = None
         r.stop()
         self._port_card.set_open(False)
+        self._reset_pressure()
         self._append_log("=== port closed ===")
 
     @Slot()
@@ -1029,14 +1037,22 @@ class PressurePage(BasePage):
         if self._reader is not None:
             self._reader = None
             self._port_card.set_open(False)
+            self._reset_pressure()
             self._append_log("=== connection lost ===")
 
     @Slot(str)
     def _on_reader_error(self, msg: str):
         self._reader = None
         self._port_card.set_open(False)
+        self._reset_pressure()
         self._append_log(f"(!) {msg}")
         self.show_error("Serial", msg)
+
+    def _reset_pressure(self):
+        """Return the display to the no-pressure state (ADC_MAX = 0%)."""
+        self._last_values = [ADC_MAX] * 4
+        self._heatmap.update_values(self._last_values)
+        self._curve.clear()
 
     @Slot(str)
     def _on_line(self, text: str):
