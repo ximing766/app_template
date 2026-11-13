@@ -1,23 +1,23 @@
 # -*- coding: utf-8 -*-
 """Theme-aware live plotting widget built on pyqtgraph.
 
-Placeholder scaffold for production-test parameter charts. The API is stable
-enough to build pages on:
+Usage::
 
-    plot = LivePlotWidget(title="Voltage", y_label="V")
-    plot.add_curve("ch1", name="Channel 1", color="#568af2")
-    plot.append("ch1", value=3.31)            # x auto-increments
-    plot.append("ch1", value=3.29, x=ts)
-    plot.clear()
+    chart = PyqtgraphChart(title="Voltage", y_label="V", window=250)
+    chart.add_curve("ch1", name="Channel 1", color="#568af2")
+    chart.append("ch1", value=3.31)            # x auto-increments
+    chart.append("ch1", value=3.29, x=ts)
+    chart.clear()
 
-Colors/backgrounds follow the app theme via :meth:`LivePlotWidget.apply_theme`.
+The x range shows at most ``window`` samples and scrolls with new data,
+mirroring :class:`plotting.matplot_chart.MatplotChart`. Only the y axis is
+labelled. Colours follow the app theme via :meth:`PyqtgraphChart.apply_theme`.
 """
 
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
 try:  # optional dependency
@@ -28,16 +28,14 @@ except Exception:  # pragma: no cover - missing optional dependency
 MAX_POINTS = 5000
 
 PLOT_COLORS = {
-    False: {  # dark
-        "background": "transparent",
+    False: {  # dark — matches base_page.py bg_view dark
+        "background": "#20252e",
         "axis": "#9aa3b0",
-        "grid": "rgba(255, 255, 255, 0.08)",
         "text": "#c3ccdf",
     },
-    True: {   # light
-        "background": "transparent",
+    True: {   # light — matches base_page.py bg_view light
+        "background": "#f5f7fb",
         "axis": "#6b7280",
-        "grid": "rgba(0, 0, 0, 0.08)",
         "text": "#2c3e50",
     },
 }
@@ -63,16 +61,17 @@ class PlotCurveSpec:
                 del self.x[:extra]
 
 
-class LivePlotWidget(QWidget):
+class PyqtgraphChart(QWidget):
     """A small wrapper that keeps pyqtgraph usage consistent across pages."""
 
-    def __init__(self, title: str = "", x_label: str = "Sample",
-                 y_label: str = "", parent=None):
+    def __init__(self, title: str = "",
+                 y_label: str = "", window: int = 250, parent=None):
         super().__init__(parent)
         self._curves: Dict[str, PlotCurveSpec] = {}
         self._plot_items: Dict[str, object] = {}
         self._sample_index = 0
         self._is_light = False
+        self._window = window   # max visible samples (scrolling x range)
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
@@ -91,17 +90,20 @@ class LivePlotWidget(QWidget):
             self._placeholder = None
             pg.setConfigOptions(antialias=True)
             self._plot = pg.PlotWidget()
-            self._plot.setBackground(QColor(0, 0, 0, 0))
-            self._plot.showGrid(x=True, y=True, alpha=0.15)
-            self._plot.setLabel("bottom", x_label)
+            self._plot.setBackground(PLOT_COLORS[False]["background"])
+            self._plot.showGrid(x=False, y=False)   # no grid
+            # Hide x-axis label; keep y-axis label only
+            self._plot.getPlotItem().getAxis("bottom").setLabel("")
+            self._plot.getPlotItem().getAxis("bottom").showLabel(False)
             if y_label:
                 self._plot.setLabel("left", y_label)
             if title:
                 self._plot.setTitle(title, color=PLOT_COLORS[False]["text"])
             self._plot.getPlotItem().setDownsampling(auto=True, mode="peak")
             self._plot.getPlotItem().setClipToView(True)
-            # Show legend so multi-curve charts are readable
             self._plot.addLegend(offset=(10, 10))
+            # Fixed visible window, same behaviour as MatplotChart
+            self._plot.setXRange(0, self._window - 1, padding=0)
             self.setMinimumHeight(280)
             layout.addWidget(self._plot)
 
@@ -139,14 +141,26 @@ class LivePlotWidget(QWidget):
         if x is None:
             self._sample_index += 1
             x = float(self._sample_index)
+        else:
+            x = float(x)
+            self._sample_index = max(self._sample_index, int(x) + 1)
 
         spec.x.append(float(x))
         spec.y.append(float(value))
-        spec.trim()
+        # Keep the same rolling window as MatplotChart
+        spec.trim(self._window)
 
         item = self._plot_items.get(key)
         if item is not None:
             item.setData(spec.x, spec.y)
+
+        # Scroll the visible x range with the newest sample
+        if self._plot is not None:
+            last_x = spec.x[-1] if spec.x else 0.0
+            if last_x >= self._window - 1:
+                self._plot.setXRange(last_x - self._window + 1, last_x, padding=0)
+            else:
+                self._plot.setXRange(0, self._window - 1, padding=0)
 
     def clear(self):
         """Drop all samples but keep the curve definitions."""
@@ -157,6 +171,8 @@ class LivePlotWidget(QWidget):
             if item is not None:
                 item.setData([], [])
         self._sample_index = 0
+        if self._plot is not None:
+            self._plot.setXRange(0, self._window - 1, padding=0)
 
     def clear_curves(self):
         """Remove every curve from the widget."""
@@ -179,6 +195,8 @@ class LivePlotWidget(QWidget):
                 )
             return
 
+        self._plot.setBackground(colors["background"])
+
         axis_color = colors["axis"]
         plot_item = self._plot.getPlotItem()
         for name in ("left", "bottom"):
@@ -186,19 +204,15 @@ class LivePlotWidget(QWidget):
             axis.setPen(pg.mkPen(axis_color))
             axis.setTextPen(pg.mkPen(axis_color))
 
-        # Update title color when a title was set
         title_label = plot_item.titleLabel
         if title_label is not None and title_label.text:
             title_label.setText(title_label.text, color=colors["text"])
 
-        # Update legend label colors
         legend = plot_item.legend
         if legend is not None:
             for sample, label in legend.items:
                 label.setAttr("color", colors["text"])
                 label.update()
-
-        self._plot.getPlotItem().getViewBox().setBackgroundColor(None)
 
     def set_y_range(self, lower: Optional[float], upper: Optional[float]):
         """Fix the Y range, or re-enable auto ranging when a bound is missing."""

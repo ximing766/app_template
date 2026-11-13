@@ -1,14 +1,12 @@
 # -*- coding: utf-8 -*-
-"""Parameter plotting (pyqtgraph) — framework stub.
+"""Plotting widgets for the app template.
 
-``LivePlotWidget`` is a theme-aware container around a pyqtgraph ``PlotWidget``
-with a bounded ring buffer per curve, so later production-test pages can stream
-measurements without writing plotting plumbing again.
-
-pyqtgraph is imported lazily: the rest of the app keeps working (with a clear
-placeholder message) when the optional dependency is missing.
+- :class:`MatplotChart`    — rolling-window chart backed by matplotlib
+- :class:`PyqtgraphChart`  — live streaming chart backed by pyqtgraph
 """
 
-from .live_plot import LivePlotWidget, PlotCurveSpec
+from .matplot_chart import MatplotChart
+from .pyqtgraph_chart import PyqtgraphChart, PlotCurveSpec
 
-__all__ = ["LivePlotWidget", "PlotCurveSpec"]
+__all__ = ["MatplotChart", "PyqtgraphChart", "PlotCurveSpec"]
+

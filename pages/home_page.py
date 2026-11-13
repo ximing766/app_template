@@ -15,8 +15,8 @@ from PySide6.QtGui import QIcon
 
 from .base_page import BasePage
 from core.constants import APP_NAME, APP_VERSION
-from plotting.chart_widget import ScrollingChartWidget
-from plotting.live_plot import LivePlotWidget
+from plotting.matplot_chart import MatplotChart
+from plotting.pyqtgraph_chart import PyqtgraphChart
 
 
 class HomePage(BasePage):
@@ -33,8 +33,8 @@ class HomePage(BasePage):
         self._container = None
         self._chart_timer = None
         self._chart_x = 0
-        self._chart_widget: ScrollingChartWidget | None = None
-        self._live_plot: LivePlotWidget | None = None
+        self._chart_widget: MatplotChart | None = None
+        self._live_plot: PyqtgraphChart | None = None
         self._chart_running = True
         super().__init__("home", parent)
 
@@ -370,24 +370,30 @@ class HomePage(BasePage):
     def _create_chart_group(self) -> QWidget:
         from PySide6.QtWidgets import QSizePolicy
 
-        group = QGroupBox("实时曲线图对比 (matplotlib ScrollingChart  vs  pyqtgraph LivePlot)")
+        group = QGroupBox("实时曲线图对比 (MatplotChart  vs  PyqtgraphChart)")
         group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         outer = QVBoxLayout(group)
         outer.setContentsMargins(8, 8, 8, 8)
-        outer.setSpacing(8)
+        outer.setSpacing(4)
 
         is_light = self._get_current_theme().lower() == "light"
 
-        # row of two charts
+        # Header labels row
+        label_row = QHBoxLayout()
+        label_row.setSpacing(10)
+        lbl_left = QLabel("MatplotChart (matplotlib)")
+        lbl_right = QLabel("PyqtgraphChart (pyqtgraph)")
+        for lbl in (lbl_left, lbl_right):
+            lbl.setAlignment(Qt.AlignCenter)
+        label_row.addWidget(lbl_left, 1)
+        label_row.addWidget(lbl_right, 1)
+        outer.addLayout(label_row)
+
+        # Charts row — no nested GroupBoxes
         charts_row = QHBoxLayout()
         charts_row.setSpacing(10)
 
-        # Left: matplotlib-based scrolling chart
-        left_box = QGroupBox("ScrollingChartWidget (matplotlib)")
-        left_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        left_layout = QVBoxLayout(left_box)
-        left_layout.setContentsMargins(4, 4, 4, 4)
-        self._chart_widget = ScrollingChartWidget(
+        self._chart_widget = MatplotChart(
             keys=self._CHART_KEYS,
             labels=self._CHART_LABELS,
             colors=self._CHART_COLORS,
@@ -395,26 +401,19 @@ class HomePage(BasePage):
             parent=self,
         )
         self._chart_widget.apply_theme(is_light)
-        left_layout.addWidget(self._chart_widget)
-        charts_row.addWidget(left_box, 1)
+        charts_row.addWidget(self._chart_widget, 1)
 
-        # Right: pyqtgraph-based live plot
-        right_box = QGroupBox("LivePlotWidget (pyqtgraph)")
-        right_box.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        right_layout = QVBoxLayout(right_box)
-        right_layout.setContentsMargins(4, 4, 4, 4)
-        self._live_plot = LivePlotWidget(
+        self._live_plot = PyqtgraphChart(
             title="",
-            x_label="Sample",
             y_label="Value",
+            window=self._CHART_WINDOW,
             parent=self,
         )
         self._live_plot.add_curve("ch1", name="Temperature (°C)", color=self._CHART_COLORS[0])
         self._live_plot.add_curve("ch2", name="Voltage (V)",       color=self._CHART_COLORS[1])
         self._live_plot.add_curve("ch3", name="Current (mA)",      color=self._CHART_COLORS[2])
         self._live_plot.apply_theme(is_light)
-        right_layout.addWidget(self._live_plot)
-        charts_row.addWidget(right_box, 1)
+        charts_row.addWidget(self._live_plot, 1)
 
         outer.addLayout(charts_row, 1)
 
@@ -431,15 +430,18 @@ class HomePage(BasePage):
         v2 =  3.3  + 0.15 * math.sin(t * 0.9 + 1.0)
         v3 = 120.0 + 30.0 * math.sin(t * 0.6 + 0.5) + 5.0 * math.cos(t * 3.0)
 
-        self._chart_widget.append("ch1", v1)
-        self._chart_widget.append("ch2", v2)
-        self._chart_widget.append("ch3", v3)
+        # One shared x per tick so every curve stays aligned on the same sample
+        x = float(self._chart_x)
+
+        self._chart_widget.append("ch1", v1, x=x)
+        self._chart_widget.append("ch2", v2, x=x)
+        self._chart_widget.append("ch3", v3, x=x)
         self._chart_widget.push()
 
         if self._live_plot is not None:
-            self._live_plot.append("ch1", v1)
-            self._live_plot.append("ch2", v2)
-            self._live_plot.append("ch3", v3)
+            self._live_plot.append("ch1", v1, x=x)
+            self._live_plot.append("ch2", v2, x=x)
+            self._live_plot.append("ch3", v3, x=x)
 
         self._chart_x += 1
 

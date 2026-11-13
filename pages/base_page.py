@@ -470,8 +470,9 @@ class BasePage(QWidget):
             padding-right: 24px;
             min-height: 18px;
         }}
-        QComboBox:hover {{ border-color: {colors['accent']}; }}
+        QComboBox:hover {{ border-color: {colors['accent']}; background-color: {colors['bg_btn_hover']}; }}
         QComboBox:focus {{ outline: none; }}
+        QComboBox:on {{ background-color: {colors['bg_btn']}; border-color: {colors['accent']}; }}
         QComboBox:disabled {{ background-color: {colors['bg_btn_disabled']}; color: {colors['text_disabled']}; }}
         QComboBox::drop-down {{
             subcontrol-origin: padding;
