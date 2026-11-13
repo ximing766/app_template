@@ -462,7 +462,7 @@ class BasePage(QWidget):
 
         /* Combo boxes — keep a visible arrow and drop the old left indentation. */
         QComboBox {{
-            background-color: {colors['bg_btn']};
+            background-color: {colors['bg_input_focus']};
             color: {colors['text']};
             border: 1px solid {colors['border_btn']};
             border-radius: 5px;
