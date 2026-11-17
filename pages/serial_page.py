@@ -437,7 +437,7 @@ class SerialPage(BasePage):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
 
-        self._title = QLabel("UWB Ranging")
+        self._title = QLabel("UWB Demo Page")
         self._title.setStyleSheet(
             "font-size: 18px; font-weight: 600; background: transparent;"
         )

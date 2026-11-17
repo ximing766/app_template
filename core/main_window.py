@@ -39,12 +39,21 @@ class NavButton(QPushButton):
         self._icon_color = "#c3ccdf"
         self._icon_color_active = "#ffffff"
         self._accent = "#568af2"
+        # Optional persistent pill drawn while idle (used by the settings button)
+        self._idle_bg = None
+        self._idle_hover_bg = None
 
     def set_active(self, active: bool):
         if self._is_active != active:
             self._is_active = active
             self.setChecked(active)
             self.update()
+
+    def set_idle_background(self, idle, hover=None):
+        """Draw a background pill even when the button is idle."""
+        self._idle_bg = idle
+        self._idle_hover_bg = hover
+        self.update()
 
     def set_colors(self, idle: str, active: str, accent: str):
         self._icon_color = idle
@@ -71,7 +80,9 @@ class NavButton(QPushButton):
         if self._is_active:
             painter.setBrush(QColor(self._accent))
         elif self._hover:
-            painter.setBrush(QColor(255, 255, 255, 28))
+            painter.setBrush(self._idle_hover_bg or QColor(255, 255, 255, 28))
+        elif self._idle_bg is not None:
+            painter.setBrush(self._idle_bg)
         else:
             painter.setBrush(Qt.NoBrush)
         painter.drawRoundedRect(self.rect().adjusted(3, 3, -3, -3), 8, 8)
@@ -476,6 +487,14 @@ class MainWindow(QMainWindow):
             btn.set_colors(icon_color, "#ffffff", "#568af2")
         if hasattr(self, "_settings_btn"):
             self._settings_btn.set_colors(icon_color, "#ffffff", "#568af2")
+            # The settings toggle always shows a pill so it reads as a control
+            # rather than another page entry.
+            if is_light:
+                self._settings_btn.set_idle_background(
+                    QColor(0, 0, 0, 22), QColor(0, 0, 0, 38))
+            else:
+                self._settings_btn.set_idle_background(
+                    QColor(255, 255, 255, 26), QColor(255, 255, 255, 48))
 
     # ------------------------------------------------------------------
     # Initialization

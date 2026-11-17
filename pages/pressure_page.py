@@ -35,6 +35,7 @@ from PySide6.QtWidgets import (
 )
 
 from pages.base_page import BasePage
+from pages.pressure_calc_window import PressureCalcDialog
 from serial_comm.port_scanner import PortScanner
 from serial_comm.serial_config import COMMON_BAUDRATES
 
@@ -42,7 +43,7 @@ from serial_comm.serial_config import COMMON_BAUDRATES
 
 REFRESH_INTERVAL_MS = 2000
 MAX_LOG_BLOCKS = 5000
-DEFAULT_BAUDRATE = 460800
+DEFAULT_BAUDRATE = 115200
 MAX_HISTORY = 300           # samples kept in the ring buffer (~6 s at 50 Hz)
 
 # ADC full-scale (12-bit MCU typical; adjust if sensor maps differently)
@@ -713,6 +714,7 @@ class PressurePage(BasePage):
         self._port_signature = None
         self._view_mode = "log"
         self._config_collapsed = False
+        self._calc_dialog: "PressureCalcDialog | None" = None
 
         super().__init__("pressure", parent)
 
@@ -754,13 +756,21 @@ class PressurePage(BasePage):
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(8)
 
-        self._title_lbl = QLabel("Pressure Monitor")
+        self._title_lbl = QLabel("Pressure Monitor Page")
         self._title_lbl.setStyleSheet(
             f"font-size: 18px; font-weight: 600; "
             f"color: {colors['text']}; background: transparent;"
         )
         layout.addWidget(self._title_lbl)
         layout.addStretch()
+
+        self._kpa_btn = QPushButton("KPa")
+        self._kpa_btn.setObjectName("ph_kpa_btn")
+        self._kpa_btn.setMinimumHeight(32)
+        self._kpa_btn.setCursor(Qt.PointingHandCursor)
+        self._kpa_btn.setToolTip("Open the pressure calculator (weight \u2192 kPa)")
+        self._kpa_btn.clicked.connect(self._show_calc_dialog)
+        layout.addWidget(self._kpa_btn)
 
         self._collapse_btn = QPushButton("\u25b2")
         self._collapse_btn.setFixedWidth(40)
@@ -792,6 +802,20 @@ class PressurePage(BasePage):
         layout.addWidget(view_box)
 
         return header
+
+    @Slot()
+    def _show_calc_dialog(self):
+        """Open (or re-focus) the weight → kPa calculator popup."""
+        is_light = self._get_current_theme().lower() == "light"
+        if self._calc_dialog is None:
+            self._calc_dialog = PressureCalcDialog(self.window())
+        self._calc_dialog.apply_theme(is_light)
+        self._calc_dialog.show_centered(self)
+
+    def on_deactivate(self):
+        # Close the popup when navigating away from the page.
+        if self._calc_dialog is not None:
+            self._calc_dialog.close()
 
     # -- config panel ---------------------------------------------------------
 
@@ -977,6 +1001,8 @@ class PressurePage(BasePage):
             self._heatmap.apply_theme(is_light)
         if hasattr(self, "_curve"):
             self._curve.apply_theme(is_light)
+        if getattr(self, "_calc_dialog", None) is not None:
+            self._calc_dialog.apply_theme(is_light)
 
     # ── view switching ────────────────────────────────────────────────────────
 
