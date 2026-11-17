@@ -205,7 +205,13 @@ class SettingsPage(BasePage):
         QApplication.quit()
 
     def show_about_dialog(self):
-        self.show_confirmation_dialog("About", f"Demo app\nVersion {APP_VERSION}\n Ofilm\nCopyright © 2026 | MIT License")
+        self.show_confirmation_dialog(
+            "About",
+            f"Demo app\n"
+            f"Version {APP_VERSION}\n"
+            f"Copyright © 2026 Ofilm\n"
+            f"License under MIT License\n"
+        )
 
     def __str__(self):
         return f"SettingsPage(id='{self.page_id}')"

@@ -49,11 +49,6 @@ MAX_HISTORY = 300           # samples kept in the ring buffer (~6 s at 50 Hz)
 # ADC full-scale (12-bit MCU typical; adjust if sensor maps differently)
 ADC_MAX = 4095
 
-# 3-level alert thresholds (fraction of ADC_MAX)
-ALERT_WARN  = 0.60    # level 1: yellow
-ALERT_HIGH  = 0.80    # level 2: orange
-ALERT_CRIT  = 0.95    # level 3: red
-
 CH_COLORS = ("#4fc3f7", "#81c784", "#ffb74d", "#f06292")   # ch1-ch4
 CH_NAMES  = ("CH1", "CH2", "CH3", "CH4")
 
@@ -103,14 +98,6 @@ def parse_pressure_line(line: str) -> "PressureFrame | None":
 
 
 def alert_level(value: int) -> int:
-    """Return 0 (OK), 1 (warn), 2 (high), 3 (critical). ADC_MAX = no pressure."""
-    r = (ADC_MAX - value) / ADC_MAX
-    if r >= ALERT_CRIT:
-        return 3
-    if r >= ALERT_HIGH:
-        return 2
-    if r >= ALERT_WARN:
-        return 1
     return 0
 
 
@@ -181,7 +168,7 @@ _HEAT_STOPS = [
 ]
 
 _LEVEL_META = [
-    # level, label,  dot_hex
+    # level, label,  dot_hex  — reserved for future use
     (0, "NORMAL", "#4CAF50"),
     (1, "WARN",   "#FFC107"),
     (2, "HIGH",   "#FF9800"),
@@ -211,7 +198,7 @@ class PressureHeatmap(QWidget):
     gradient pressure bar + raw ADC value.
 
     Layout per row (height ROW_H px):
-        [CH#] [BADGE] [══════▓▓▓░░░░░░░] [4096]
+        [CH#]  [▓▓▓░░░░░░░] [4096]
     The bar uses the same heat gradient as the cursor colour.
     A thin colour legend strip sits at the bottom of the whole widget.
     """
@@ -245,36 +232,32 @@ class PressureHeatmap(QWidget):
         w, h      = self.width(), self.height()
         is_light  = self._is_light
 
-        text_primary  = QColor("#e8ecf0" if not is_light else "#1e2a38")
         text_muted    = QColor("#9aa3b0" if not is_light else "#6b7280")
         row_bg        = QColor(255, 255, 255, 12) if not is_light else QColor(0, 0, 0, 6)
         row_border    = QColor(255, 255, 255, 18) if not is_light else QColor(0, 0, 0, 12)
         track_bg      = QColor(255, 255, 255, 18) if not is_light else QColor(0, 0, 0, 10)
 
         px = self.PAD_X
-        legend_h = 16
+        legend_h = 20
         rows_total_h = h - 2 * self.PAD_Y - legend_h - 4
-        row_h = max(36, (rows_total_h - 3 * self.ROW_GAP) / 4)
+        row_h = max(40, (rows_total_h - 3 * self.ROW_GAP) / 4)
 
-        # ── channel rows ──────────────────────────────────────────────────────
-        info_w   = 72
-        spacing  = 10
-        bar_pad  = 10    # right margin so bar doesn't touch the card edge
-        bar_x    = px + info_w + spacing
-        bar_w    = w - bar_x - px - bar_pad
+        # ── layout constants ──────────────────────────────────────────────────
+        info_w  = 42     # narrowed: just fits "CH1\n4095"
+        gap     = 8      # gap between info block and bar
+        bar_pad = 8      # right margin
+        bar_x   = px + info_w + gap
+        bar_w   = w - bar_x - px - bar_pad
 
-        # Fixed item heights — tightly packed, vertically centred as a block
-        CH_H    = 15   # channel name
-        VAL_H   = 13   # ADC value
-        BADGE_H = 13   # status line
+        CH_H    = 15
+        VAL_H   = 13
         GAP_I   =  3
-        BLOCK_H = CH_H + GAP_I + VAL_H + GAP_I + BADGE_H
+        BLOCK_H = CH_H + GAP_I + VAL_H
 
         font_fam = p.font().family()
 
         for idx in range(4):
             val = self._values[idx]
-            lv  = alert_level(val)
             pct = (ADC_MAX - val) / ADC_MAX
 
             ry = self.PAD_Y + idx * (row_h + self.ROW_GAP)
@@ -285,57 +268,43 @@ class PressureHeatmap(QWidget):
             row_path.addRoundedRect(row_rect, 8, 8)
             p.fillPath(row_path, row_bg)
             p.setPen(QPen(row_border, 0.8))
-            # NoBrush: drawPath() fills closed paths with the current brush,
-            # and the previous row's status dot left a coloured brush set.
             p.setBrush(Qt.NoBrush)
             p.drawPath(row_path)
 
             ix = px + 8
-            iy = ry + (row_h - BLOCK_H) / 2   # vertically centre the block
+            iy = ry + (row_h - BLOCK_H) / 2
 
-            ch_col  = QColor(CH_COLORS[idx])
-            _, badge_lbl, dot_hex = _LEVEL_META[lv]
-            stat_col = QColor(dot_hex)
+            ch_col = QColor(CH_COLORS[idx])
 
-            # 1. Channel name — 9pt, channel colour
-            font_ch = QFont(font_fam, 9, QFont.Bold)
+            # Channel name — 10pt bold
+            font_ch = QFont(font_fam, 10, QFont.Bold)
             p.setFont(font_ch)
             p.setPen(ch_col)
             p.drawText(QRectF(ix, iy, info_w, CH_H),
                        Qt.AlignVCenter | Qt.AlignLeft, CH_NAMES[idx])
 
-            # 2. ADC value — 8pt, channel colour
+            # ADC value — monospace 10pt, slightly muted
             val_y = iy + CH_H + GAP_I
-            font_val = QFont("Consolas", 8)
+            font_val = QFont("Consolas", 10, QFont.Normal)
             font_val.setStyleHint(QFont.Monospace)
             p.setFont(font_val)
-            p.setPen(ch_col)
+            p.setPen(ch_col.darker(115) if is_light else ch_col.lighter(80))
             p.drawText(QRectF(ix, val_y, info_w, VAL_H),
                        Qt.AlignVCenter | Qt.AlignLeft, str(val))
 
-            # 3. Status — 8pt, status colour, preceded by a matching dot
-            stat_y = val_y + VAL_H + GAP_I
-            p.setPen(Qt.NoPen)
-            p.setBrush(stat_col)
-            cy_dot = stat_y + BADGE_H / 2
-            p.drawEllipse(QPointF(ix + 3, cy_dot), 2.5, 2.5)
-
-            font_stat = QFont(font_fam, 8)
-            p.setFont(font_stat)
-            p.setPen(stat_col if lv > 0 else text_muted)
-            p.drawText(QRectF(ix + 10, stat_y, info_w - 10, BADGE_H),
-                       Qt.AlignVCenter | Qt.AlignLeft, badge_lbl)
-
-            # Pressure bar — vertically centred
+            # Pressure bar — taller, vertically centred
+            bar_h = max(16, row_h * 0.55)
             cy    = ry + row_h / 2
-            bar_h = max(14, row_h * 0.46)
             bar_y = cy - bar_h / 2
+
             if bar_w > 4:
+                # Track
                 track_rect = QRectF(bar_x, bar_y, bar_w, bar_h)
                 track_path = QPainterPath()
                 track_path.addRoundedRect(track_rect, self.BAR_R, self.BAR_R)
                 p.fillPath(track_path, track_bg)
 
+                # Fill
                 fill_w = max(2 * self.BAR_R, pct * bar_w)
                 fill_rect = QRectF(bar_x, bar_y, fill_w, bar_h)
                 fill_path = QPainterPath()
@@ -346,12 +315,31 @@ class PressureHeatmap(QWidget):
                 grad.setColorAt(max(0.01, pct), heat)
                 p.fillPath(fill_path, grad)
 
-                font_pct = QFont(font_fam, 8, QFont.Bold)
+                # Percentage label — inside fill if wide enough, else right of fill
+                font_pct = QFont(font_fam, 9, QFont.Bold)
                 p.setFont(font_pct)
-                pct_txt  = f"{int(pct * 100)}%"
-                txt_rect = QRectF(bar_x + 6, bar_y, bar_w - 12, bar_h)
-                p.setPen(QColor(255, 255, 255, 220) if pct > 0.12 else text_muted)
-                p.drawText(txt_rect, Qt.AlignVCenter | Qt.AlignLeft, pct_txt)
+                pct_txt = f"{int(pct * 100)}%"
+                fm = p.fontMetrics()
+                txt_w = fm.horizontalAdvance(pct_txt)
+
+                inside_threshold = txt_w + 14
+                if fill_w >= inside_threshold:
+                    # Draw inside the fill, right-aligned
+                    txt_rect = QRectF(bar_x + 4, bar_y, fill_w - 8, bar_h)
+                    p.setPen(QColor(255, 255, 255, 220))
+                    p.drawText(txt_rect, Qt.AlignVCenter | Qt.AlignRight, pct_txt)
+                else:
+                    # Draw to the right of the fill
+                    label_x = bar_x + fill_w + 4
+                    if label_x + txt_w < bar_x + bar_w - 2:
+                        p.setPen(text_muted)
+                        p.drawText(QRectF(label_x, bar_y, txt_w + 4, bar_h),
+                                   Qt.AlignVCenter | Qt.AlignLeft, pct_txt)
+                    else:
+                        # Fallback: inside the track, left-aligned
+                        p.setPen(text_muted)
+                        p.drawText(QRectF(bar_x + 6, bar_y, bar_w - 12, bar_h),
+                                   Qt.AlignVCenter | Qt.AlignLeft, pct_txt)
 
         # ── colour legend strip ───────────────────────────────────────────────
         legend_y  = h - self.PAD_Y - legend_h + 2
@@ -366,15 +354,25 @@ class PressureHeatmap(QWidget):
             leg_path.addRoundedRect(leg_rect, 4, 4)
             p.fillPath(leg_path, grad_leg)
 
-            # Tick labels: 0, 25%, 50%, 75%, 100%
+            # Tick labels: 0 → 100%
             font_tick = QFont(font_fam, 6)
             p.setFont(font_tick)
             p.setPen(text_muted)
+            tick_y = legend_y + 10
+            tick_h = 12
+            tick_w = 32
             for frac, lbl in ((0.0, "0"), (0.25, "25%"), (0.5, "50%"),
                                (0.75, "75%"), (1.0, "100%")):
                 tx = legend_x + frac * legend_w
-                align = Qt.AlignLeft if frac == 0 else (Qt.AlignRight if frac == 1.0 else Qt.AlignCenter)
-                p.drawText(QRectF(tx - 16, legend_y + 10, 32, 12), align, lbl)
+                if frac == 0.0:
+                    p.drawText(QRectF(tx, tick_y, tick_w, tick_h),
+                               Qt.AlignLeft | Qt.AlignVCenter, lbl)
+                elif frac == 1.0:
+                    p.drawText(QRectF(tx - tick_w, tick_y, tick_w, tick_h),
+                               Qt.AlignRight | Qt.AlignVCenter, lbl)
+                else:
+                    p.drawText(QRectF(tx - tick_w / 2, tick_y, tick_w, tick_h),
+                               Qt.AlignHCenter | Qt.AlignVCenter, lbl)
 
         p.end()
 
