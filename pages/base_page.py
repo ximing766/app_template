@@ -7,14 +7,16 @@ from pathlib import Path
 
 from PySide6.QtCore import (
     Qt, Signal, QTimer, QSize, QEvent, QEasingCurve, QPropertyAnimation,
-    QStandardPaths,
+    QStandardPaths, QPoint,
 )
 from PySide6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QMessageBox, QSplitter, QLabel,
     QPushButton, QFrame, QGraphicsOpacityEffect, QComboBox,
+    QDialog, QGraphicsDropShadowEffect, QScrollArea,
 )
 from PySide6.QtGui import (
     QFont, QColor, QIcon, QPainter, QPixmap, QPainterPath, QPen,
+    QMouseEvent,
 )
 
 # QSS cannot draw a check mark or an arrow with plain border rules, so the
@@ -1074,4 +1076,269 @@ class BasePage(QWidget):
         
         box.exec()
         return box.clickedButton() == yes_btn
+
+
+# ── MyDialog ─────────────────────────────────────────────────────────────────
+
+_DIALOG_THEMES = {
+    False: {   # dark
+        "card":          "#2b323b",
+        "border":        "rgba(255,255,255,0.12)",
+        "title_bg":      "#242b33",
+        "title_border":  "rgba(255,255,255,0.08)",
+        "text":          "#e8ecf0",
+        "muted":         "#9aa3b0",
+        "close_hover_bg":"rgba(255,255,255,0.10)",
+        "close_hover_fg":"#e8ecf0",
+        "shadow":        QColor(0, 0, 0, 160),
+        "separator":     "rgba(255,255,255,0.08)",
+    },
+    True: {    # light
+        "card":          "#ffffff",
+        "border":        "rgba(0,0,0,0.10)",
+        "title_bg":      "#f4f6f9",
+        "title_border":  "rgba(0,0,0,0.07)",
+        "text":          "#1f2733",
+        "muted":         "#6b7686",
+        "close_hover_bg":"rgba(0,0,0,0.07)",
+        "close_hover_fg":"#1f2733",
+        "shadow":        QColor(0, 0, 0, 60),
+        "separator":     "rgba(0,0,0,0.07)",
+    },
+}
+
+_DIALOG_SHADOW_MARGIN = 16
+
+
+class MyDialog(QDialog):
+    """Frameless, theme-aware base dialog.
+
+    Sub-classes place their content in ``body_layout`` and call
+    ``apply_theme(is_light)`` whenever the page theme changes.
+
+    Example::
+
+        class SettingsDialog(MyDialog):
+            def __init__(self, parent=None):
+                super().__init__("Settings", parent)
+                self.body_layout.addWidget(QLabel("Hello"))
+
+        # From inside a BasePage:
+        dlg = SettingsDialog(self.window())
+        dlg.apply_theme(self._get_current_theme() == "light")
+        dlg.show_centered(self)
+    """
+
+    def __init__(self, title: str = "", parent=None, *,
+                 width: int = 420, resizable: bool = False) -> None:
+        super().__init__(parent)
+        self._title_text  = title
+        self._is_light    = False
+        self._drag_offset: "QPoint | None" = None
+
+        self.setWindowFlags(Qt.Dialog | Qt.FramelessWindowHint)
+        self.setAttribute(Qt.WA_TranslucentBackground)
+        self.setModal(False)
+        if resizable:
+            self.setMinimumWidth(width)
+        else:
+            self.setFixedWidth(width)
+
+        self._build_chrome()
+        self.apply_theme(False)
+
+    # ── chrome ────────────────────────────────────────────────────────────────
+
+    def _build_chrome(self) -> None:
+        """Build the outer shadow wrapper + card + title bar + body."""
+        m = _DIALOG_SHADOW_MARGIN
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(m, m, m, m)
+        outer.setSpacing(0)
+
+        # Card frame (receives the drop-shadow effect)
+        self._card = QFrame(self)
+        self._card.setObjectName("MyDialog_card")
+        outer.addWidget(self._card)
+
+        self._shadow = QGraphicsDropShadowEffect(self._card)
+        self._shadow.setBlurRadius(32)
+        self._shadow.setOffset(0, 8)
+        self._card.setGraphicsEffect(self._shadow)
+
+        card_layout = QVBoxLayout(self._card)
+        card_layout.setContentsMargins(0, 0, 0, 0)
+        card_layout.setSpacing(0)
+
+        # Title bar
+        self._title_bar = QFrame(self._card)
+        self._title_bar.setObjectName("MyDialog_title_bar")
+        tb_layout = QHBoxLayout(self._title_bar)
+        tb_layout.setContentsMargins(16, 0, 8, 0)
+        tb_layout.setSpacing(8)
+
+        self._title_lbl = QLabel(self._title_text, self._title_bar)
+        self._title_lbl.setObjectName("MyDialog_title")
+        tb_layout.addWidget(self._title_lbl)
+        tb_layout.addStretch(1)
+
+        self._close_btn = QPushButton("\u2715", self._title_bar)
+        self._close_btn.setObjectName("MyDialog_close")
+        self._close_btn.setFixedSize(28, 28)
+        self._close_btn.setCursor(Qt.PointingHandCursor)
+        self._close_btn.setToolTip("Close")
+        self._close_btn.clicked.connect(self.close)
+        tb_layout.addWidget(self._close_btn)
+
+        card_layout.addWidget(self._title_bar)
+
+        # Separator line between title bar and body
+        sep = QFrame(self._card)
+        sep.setObjectName("MyDialog_sep")
+        sep.setFixedHeight(1)
+        sep.setFrameShape(QFrame.NoFrame)
+        card_layout.addWidget(sep)
+        self._sep = sep
+
+        # Body container — subclasses add widgets here
+        body_wrapper = QWidget(self._card)
+        body_wrapper.setObjectName("MyDialog_body")
+        self._body_layout = QVBoxLayout(body_wrapper)
+        self._body_layout.setContentsMargins(16, 14, 16, 16)
+        self._body_layout.setSpacing(10)
+        card_layout.addWidget(body_wrapper)
+
+    @property
+    def body_layout(self) -> QVBoxLayout:
+        """The layout subclasses add content to."""
+        return self._body_layout
+
+    def set_title(self, text: str) -> None:
+        self._title_text = text
+        self._title_lbl.setText(text)
+
+    # ── theme ─────────────────────────────────────────────────────────────────
+
+    def apply_theme(self, is_light: bool) -> None:
+        """Apply dark/light colour scheme.  Call again whenever the page theme changes."""
+        self._is_light = bool(is_light)
+        t = _DIALOG_THEMES[self._is_light]
+        self._shadow.setColor(t["shadow"])
+
+        self.setStyleSheet(f"""
+            QDialog {{ background: transparent; }}
+
+            #MyDialog_card {{
+                background-color: {t['card']};
+                border: 1px solid {t['border']};
+                border-radius: 10px;
+            }}
+            #MyDialog_title_bar {{
+                background-color: {t['title_bg']};
+                border-top-left-radius: 10px;
+                border-top-right-radius: 10px;
+                border-bottom: 1px solid {t['title_border']};
+                min-height: 42px;
+                max-height: 42px;
+            }}
+            QLabel#MyDialog_title {{
+                color: {t['text']};
+                font-size: 14px;
+                font-weight: 600;
+                background: transparent;
+            }}
+            QPushButton#MyDialog_close {{
+                background: transparent;
+                border: none;
+                border-radius: 6px;
+                color: {t['muted']};
+                font-size: 14px;
+            }}
+            QPushButton#MyDialog_close:hover {{
+                background-color: {t['close_hover_bg']};
+                color: {t['close_hover_fg']};
+            }}
+            #MyDialog_sep {{
+                background-color: {t['separator']};
+                border: none;
+            }}
+            #MyDialog_body {{
+                background: transparent;
+            }}
+            #MyDialog_body QLabel {{
+                color: {t['text']};
+                background: transparent;
+            }}
+            #MyDialog_body QLabel:disabled {{
+                color: {t['muted']};
+            }}
+        """)
+        # Allow subclasses to react to theme changes
+        self.on_theme_changed(self._is_light, t)
+
+    def on_theme_changed(self, is_light: bool, colors: dict) -> None:
+        """Override to apply additional theme-dependent styling to subclass widgets."""
+        pass
+
+    # ── positioning ───────────────────────────────────────────────────────────
+
+    def show_centered(self, anchor: "QWidget | None" = None) -> None:
+        """Show (or raise) the dialog centred over the main window."""
+        if self.isVisible():
+            self.raise_()
+            self.activateWindow()
+            return
+
+        ref = anchor or self.parentWidget()
+        window = ref.window() if ref is not None else None
+
+        self.adjustSize()
+        if window is not None:
+            c = window.frameGeometry().center()
+            pos = QPoint(c.x() - self.width() // 2,
+                         c.y() - self.height() // 2)
+        else:
+            pos = QPoint(200, 200)
+
+        screen = window.screen() if window is not None else self.screen()
+        if screen is not None:
+            ag = screen.availableGeometry()
+            pos.setX(max(ag.left(), min(pos.x(), ag.right()  - self.width())))
+            pos.setY(max(ag.top(),  min(pos.y(), ag.bottom() - self.height())))
+
+        self.move(pos)
+        self.show()
+        # Re-apply theme after first polish so QSS takes effect immediately
+        self.apply_theme(self._is_light)
+        self.raise_()
+        self.activateWindow()
+
+    # ── drag to move ──────────────────────────────────────────────────────────
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.LeftButton:
+            tb_rect = self._title_bar.geometry()
+            if tb_rect.contains(event.position().toPoint()):
+                self._drag_offset = (
+                    event.globalPosition().toPoint() - self.frameGeometry().topLeft()
+                )
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._drag_offset is not None and event.buttons() & Qt.LeftButton:
+            self.move(event.globalPosition().toPoint() - self._drag_offset)
+            return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        self._drag_offset = None
+        super().mouseReleaseEvent(event)
+
+    # ── Esc closes; Enter does not ────────────────────────────────────────────
+
+    def keyPressEvent(self, event) -> None:
+        if event.key() in (Qt.Key_Return, Qt.Key_Enter):
+            event.ignore()
+            return
+        super().keyPressEvent(event)
 

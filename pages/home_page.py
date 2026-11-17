@@ -13,7 +13,7 @@ from PySide6.QtWidgets import (
 )
 from PySide6.QtGui import QIcon
 
-from .base_page import BasePage
+from .base_page import BasePage, MyDialog
 from core.constants import APP_NAME, APP_VERSION
 from plotting.matplot_chart import MatplotChart
 from plotting.pyqtgraph_chart import PyqtgraphChart
@@ -94,6 +94,11 @@ class HomePage(BasePage):
         btn4.setCheckable(True)
         btn4.toggled.connect(lambda checked: self._show_message(f"切换按钮: {'选中' if checked else '未选中'}"))
         layout.addWidget(btn4)
+
+        # MyDialog 弹窗按钮
+        btn_dlg = QPushButton("打开 MyDialog")
+        btn_dlg.clicked.connect(self._open_demo_dialog)
+        layout.addWidget(btn_dlg)
         
         layout.addStretch()
         group.setLayout(layout)
@@ -362,6 +367,30 @@ class HomePage(BasePage):
     def _show_message(self, message: str):
         """显示状态消息（在控制台输出，避免过多弹窗）"""
         pass
+
+    def _open_demo_dialog(self):
+        """演示 MyDialog 弹窗效果。"""
+        is_light = self._get_current_theme().lower() == "light"
+        if not hasattr(self, "_demo_dialog") or self._demo_dialog is None:
+            dlg = MyDialog("演示弹窗 / MyDialog Demo", self.window(), width=400)
+
+            from PySide6.QtWidgets import QLabel as _L, QHBoxLayout as _H, QWidget as _W
+            dlg.body_layout.addWidget(_L("这是一个继承自 MyDialog 的弹窗。"))
+            dlg.body_layout.addWidget(_L("无边框 · 阴影 · 主题适配 · 可拖动标题栏"))
+
+            sep = __import__("PySide6.QtWidgets", fromlist=["QFrame"]).QFrame()
+            sep.setFrameShape(__import__("PySide6.QtWidgets", fromlist=["QFrame"]).QFrame.HLine)
+            sep.setObjectName("MyDialog_sep")
+            dlg.body_layout.addWidget(sep)
+
+            info = _L("子类只需往 body_layout 里塞控件即可。")
+            info.setWordWrap(True)
+            dlg.body_layout.addWidget(info)
+
+            self._demo_dialog = dlg
+
+        self._demo_dialog.apply_theme(is_light)
+        self._demo_dialog.show_centered(self)
 
     # ------------------------------------------------------------------
     # Chart group — ScrollingChartWidget + LivePlotWidget side by side
