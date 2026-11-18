@@ -12,7 +12,7 @@ Header  : title, port selector, baud selector, Open/Close, collapse button,
 Config  : collapsible port card (single board).
 Bottom  :
   Log view  — plain-text console.
-  View view — QSplitter(pressure heatmap | alert strip + live curve).
+  View view — QSplitter(pressure heatmap | data table + live curve).
 """
 
 import re
@@ -22,10 +22,10 @@ from collections import deque
 import serial
 
 from PySide6.QtCore import (
-    Qt, QThread, Signal, Slot, QTimer, QPointF, QRectF, QSizeF,
+    Qt, QThread, Signal, Slot, QTimer, QPointF, QRectF, QSizeF, QUrl,
 )
 from PySide6.QtGui import (
-    QColor, QFont, QFontMetrics, QIntValidator, QLinearGradient,
+    QColor, QDesktopServices, QFont, QFontMetrics, QIntValidator, QLinearGradient,
     QPainter, QPainterPath, QPen, QRadialGradient,
 )
 from PySide6.QtWidgets import (
@@ -38,6 +38,7 @@ from pages.base_page import BasePage
 from pages.pressure_calc_window import PressureCalcDialog
 from serial_comm.port_scanner import PortScanner
 from serial_comm.serial_config import COMMON_BAUDRATES
+from tools.pressure_curve import res_to_pressure
 
 # ── constants ────────────────────────────────────────────────────────────────
 
@@ -52,8 +53,18 @@ ADC_MAX = 4095
 CH_COLORS = ("#4fc3f7", "#81c784", "#ffb74d", "#f06292")   # ch1-ch4
 CH_NAMES  = ("CH1", "CH2", "CH3", "CH4")
 
+# ── tunable layout ratios ─────────────────────────────────────────────────────
+# Horizontal split: left heatmap width vs right panel width.
+HEATMAP_CHART_RATIO = (1, 2)
+# Vertical split inside the right panel: data table height vs curve height.
+TABLE_CHART_RATIO = (1, 3)
+# Data table repaint cadence (kept slower than the real-time chart).
+TABLE_REFRESH_INTERVAL_MS = 300
+
 _DATA_RE = re.compile(
-    r"CH1=(\d+)\s+CH2=(\d+)\s+CH3=(\d+)\s+CH4=(\d+)", re.IGNORECASE
+    r"CH1=(\d+)\s+CH2=(\d+)\s+CH3=(\d+)\s+CH4=(\d+)"
+    r"(?:\s+R1=(\d+)\s+R2=(\d+)\s+R3=(\d+)\s+R4=(\d+))?",
+    re.IGNORECASE,
 )
 
 # Theme colour tokens (mirrors serial_page.py pattern)
@@ -84,17 +95,21 @@ _CHEVRON_PATH = os.path.join(
 
 class PressureFrame:
     """One parsed sensor frame."""
-    __slots__ = ("ch",)
+    __slots__ = ("ch", "res")
 
-    def __init__(self, ch1: int, ch2: int, ch3: int, ch4: int):
-        self.ch = (ch1, ch2, ch3, ch4)
+    def __init__(self, ch1: int, ch2: int, ch3: int, ch4: int,
+                 r1: int = 0, r2: int = 0, r3: int = 0, r4: int = 0):
+        self.ch  = (ch1, ch2, ch3, ch4)
+        self.res = (r1,  r2,  r3,  r4)
 
 
 def parse_pressure_line(line: str) -> "PressureFrame | None":
     m = _DATA_RE.search(line)
     if not m:
         return None
-    return PressureFrame(int(m[1]), int(m[2]), int(m[3]), int(m[4]))
+    r1, r2, r3, r4 = (int(m[i]) if m[i] is not None else 0 for i in (5, 6, 7, 8))
+    return PressureFrame(int(m[1]), int(m[2]), int(m[3]), int(m[4]),
+                         r1, r2, r3, r4)
 
 
 def alert_level(value: int) -> int:
@@ -194,11 +209,10 @@ def _heat_color(value: int) -> QColor:
 # ── pressure zone panel (vertical 4-row layout) ───────────────────────────────
 
 class PressureHeatmap(QWidget):
-    """Vertical 4-row zone panel: each row = channel label + alert badge +
-    gradient pressure bar + raw ADC value.
+    """Vertical 4-row zone panel: each row = channel label + gradient pressure bar.
 
     Layout per row (height ROW_H px):
-        [CH#]  [▓▓▓░░░░░░░] [4096]
+        [CH#]  [▓▓▓░░░░░░░]
     The bar uses the same heat gradient as the cursor colour.
     A thin colour legend strip sits at the bottom of the whole widget.
     """
@@ -233,7 +247,7 @@ class PressureHeatmap(QWidget):
         is_light  = self._is_light
 
         text_muted    = QColor("#9aa3b0" if not is_light else "#6b7280")
-        row_bg        = QColor(255, 255, 255, 12) if not is_light else QColor(0, 0, 0, 6)
+        row_bg        = QColor(40, 44, 52, 90) if not is_light else QColor(255, 255, 255, 90)
         row_border    = QColor(255, 255, 255, 18) if not is_light else QColor(0, 0, 0, 12)
         track_bg      = QColor(255, 255, 255, 18) if not is_light else QColor(0, 0, 0, 10)
 
@@ -243,16 +257,11 @@ class PressureHeatmap(QWidget):
         row_h = max(40, (rows_total_h - 3 * self.ROW_GAP) / 4)
 
         # ── layout constants ──────────────────────────────────────────────────
-        info_w  = 42     # narrowed: just fits "CH1\n4095"
+        info_w  = 46     # channel label width
         gap     = 8      # gap between info block and bar
         bar_pad = 8      # right margin
         bar_x   = px + info_w + gap
         bar_w   = w - bar_x - px - bar_pad
-
-        CH_H    = 15
-        VAL_H   = 13
-        GAP_I   =  3
-        BLOCK_H = CH_H + GAP_I + VAL_H
 
         font_fam = p.font().family()
 
@@ -272,28 +281,17 @@ class PressureHeatmap(QWidget):
             p.drawPath(row_path)
 
             ix = px + 8
-            iy = ry + (row_h - BLOCK_H) / 2
-
             ch_col = QColor(CH_COLORS[idx])
 
-            # Channel name — 10pt bold
-            font_ch = QFont(font_fam, 10, QFont.Bold)
+            # Channel name — 11pt bold, channel colour, vertically centred
+            font_ch = QFont(font_fam, 11, QFont.Bold)
             p.setFont(font_ch)
             p.setPen(ch_col)
-            p.drawText(QRectF(ix, iy, info_w, CH_H),
+            p.drawText(QRectF(ix, ry, info_w, row_h),
                        Qt.AlignVCenter | Qt.AlignLeft, CH_NAMES[idx])
 
-            # ADC value — monospace 10pt, slightly muted
-            val_y = iy + CH_H + GAP_I
-            font_val = QFont("Consolas", 10, QFont.Normal)
-            font_val.setStyleHint(QFont.Monospace)
-            p.setFont(font_val)
-            p.setPen(ch_col.darker(115) if is_light else ch_col.lighter(80))
-            p.drawText(QRectF(ix, val_y, info_w, VAL_H),
-                       Qt.AlignVCenter | Qt.AlignLeft, str(val))
-
             # Pressure bar — taller, vertically centred
-            bar_h = max(16, row_h * 0.55)
+            bar_h = max(22, row_h * 0.66)
             cy    = ry + row_h / 2
             bar_y = cy - bar_h / 2
 
@@ -316,7 +314,7 @@ class PressureHeatmap(QWidget):
                 p.fillPath(fill_path, grad)
 
                 # Percentage label — inside fill if wide enough, else right of fill
-                font_pct = QFont(font_fam, 9, QFont.Bold)
+                font_pct = QFont(font_fam, 10, QFont.Bold)
                 p.setFont(font_pct)
                 pct_txt = f"{int(pct * 100)}%"
                 fm = p.fontMetrics()
@@ -377,6 +375,138 @@ class PressureHeatmap(QWidget):
         p.end()
 
 
+# ── channel data table (matches README format) ────────────────────────────────
+
+def _format_pressure(kpa: "float | None") -> str:
+    """Render a pressure for the table: ``—`` when unavailable, else 2 dp."""
+    return "\u2014" if kpa is None else f"{kpa:.2f}"
+
+
+class PressureDataTable(QWidget):
+    """4-channel data table above the curve, mirroring the README layout::
+
+          |       | CH1 | CH2 | CH3 | CH4 |
+          | Adc   | ... | ... | ... | ... |
+          | Res   | ... | ... | ... | ... |
+          | Press | ... | ... | ... | ... |   (kPa, from the calibration curve)
+
+    Refresh is throttled to TABLE_REFRESH_INTERVAL_MS so the numbers stay
+    readable while the chart updates in real time.
+    """
+
+    ROW_NAMES   = ("ADC", "R(KΩ)", "kPa")
+    COL_LABEL_W = 60     # leading label column width (px)
+    HEADER_H    = 30     # header row height (px)
+
+    def __init__(self, is_light: bool = False, parent=None):
+        super().__init__(parent)
+        self._is_light = is_light
+        self._adc   = [0] * 4
+        self._res   = [0] * 4
+        self._press = ["\u2014"] * 4   # kPa, computed from _res via the calibration curve
+        self.setMinimumHeight(self.HEADER_H + len(self.ROW_NAMES) * 26)
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
+        self._timer = QTimer(self)
+        self._timer.setInterval(TABLE_REFRESH_INTERVAL_MS)
+        self._timer.timeout.connect(self.update)
+        self._timer.start()
+
+    def update_values(self, adc: "list[int]",
+                      res: "tuple[int, int, int, int]" = (0, 0, 0, 0)):
+        self._adc = list(adc)
+        self._res = list(res)
+        self._press = [_format_pressure(res_to_pressure(r)) for r in self._res]
+
+    def clear(self):
+        self._adc = [0] * 4
+        self._res = [0] * 4
+        self._press = ["\u2014"] * 4
+        self.update()
+
+    def apply_theme(self, is_light: bool):
+        self._is_light = is_light
+        self.update()
+
+    def paintEvent(self, _event):
+        p = QPainter(self)
+        p.setRenderHint(QPainter.Antialiasing)
+
+        w, h = self.width(), self.height()
+        is_light = self._is_light
+
+        card_bg       = QColor(40, 44, 52, 90) if not is_light else QColor(255, 255, 255, 90)
+        head_bg       = QColor(48, 52, 60, 140) if not is_light else QColor(240, 243, 247, 160)
+        line_color    = QColor(255, 255, 255, 26) if not is_light else QColor(0, 0, 0, 16)
+        text_value    = QColor(255, 255, 255, 230) if not is_light else QColor(30, 30, 30, 220)
+        row_label_col = QColor("#4f98f7" if not is_light else "#4fc3f7")
+
+        # Rounded card background
+        card_path = QPainterPath()
+        card_path.addRoundedRect(QRectF(0, 0, w, h), 8, 8)
+        p.fillPath(card_path, card_bg)
+
+        # ── geometry ──
+        n_data   = len(self.ROW_NAMES)
+        header_h = min(self.HEADER_H, h - n_data)
+        data_h   = max(1.0, (h - header_h) / n_data)
+
+        label_w = self.COL_LABEL_W
+        col_w   = (w - label_w) / 4
+
+        font_head  = QFont(p.font().family(), 11, QFont.Bold)
+        font_label = QFont(p.font().family(), 11, QFont.Bold)
+        font_val   = QFont(p.font().family(), 11, QFont.Bold)
+        font_val.setStyleHint(QFont.Monospace)
+
+        # ── header row ──
+        p.fillRect(QRectF(0, 0, w, header_h), head_bg)
+        p.setFont(font_head)
+        for ci in range(4):
+            p.setPen(QColor(CH_COLORS[ci]))
+            p.drawText(QRectF(label_w + ci * col_w, 0, col_w, header_h),
+                       Qt.AlignCenter, CH_NAMES[ci])
+
+        # ── data rows ──
+        for ri in range(n_data):
+            ry = header_h + ri * data_h
+            rh = data_h
+
+            # Row label — bold, accent colour
+            p.setFont(font_label)
+            p.setPen(row_label_col)
+            p.drawText(QRectF(6, ry, label_w - 6, rh),
+                       Qt.AlignVCenter | Qt.AlignLeft, self.ROW_NAMES[ri])
+
+            # Values
+            p.setFont(font_val)
+            p.setPen(text_value)
+            for ci in range(4):
+                if ri == 0:      # Adc
+                    text = str(self._adc[ci])
+                elif ri == 1:    # Res
+                    rv = self._res[ci]
+                    text = "\u2014" if rv == 0 else str(rv)
+                else:            # Press (kPa)
+                    text = self._press[ci]
+                p.drawText(QRectF(label_w + ci * col_w, ry, col_w, rh),
+                           Qt.AlignCenter, text)
+
+        # ── grid lines ──
+        p.setPen(QPen(line_color, 0.8))
+        # Horizontal separators between rows
+        for ri in range(1, n_data + 1):
+            gy = header_h + ri * data_h
+            if gy < h:
+                p.drawLine(QPointF(0, gy), QPointF(w, gy))
+        # Vertical separators (label column + between data columns)
+        p.drawLine(QPointF(label_w, 0), QPointF(label_w, h))
+        for ci in range(1, 4):
+            gx = label_w + ci * col_w
+            p.drawLine(QPointF(gx, 0), QPointF(gx, h))
+
+        p.end()
+
+
 # ── live curve (pure QPainter, no matplotlib dependency) ─────────────────────
 
 class PressureCurve(QWidget):
@@ -394,11 +524,11 @@ class PressureCurve(QWidget):
         ]
         self._total_samples = 0   # monotonic counter for X-axis labels
         self._timer = QTimer(self)
-        self._timer.setInterval(40)   # ~25 fps
+        self._timer.setInterval(40)    # ~25 fps
         self._timer.timeout.connect(self.update)
         self._timer.start()
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
-        self.setMinimumSize(240, 160)
+        self.setMinimumSize(240, 200)
 
     def push(self, values: "list[int]"):
         for i, v in enumerate(values):
@@ -428,7 +558,7 @@ class PressureCurve(QWidget):
         bg_color    = QColor(40, 44, 52, 90) if not is_light else QColor(255, 255, 255, 90)
 
         # Margins — mb enlarged to fit X-axis labels
-        ml, mr, mt, mb = 44, 12, 10, 36
+        ml, mr, mt, mb = 44, 14, 10, 36
 
         # Background
         bg_path = QPainterPath()
@@ -450,11 +580,10 @@ class PressureCurve(QWidget):
             p.drawLine(QPointF(ml, y), QPointF(ml + plot_w, y))
 
         # Y axis labels
-        font_ax = QFont(p.font().family(), 7)
+        font_ax = QFont(p.font().family(), 9)
         p.setFont(font_ax)
         p.setPen(axis_color)
         for i in range(grid_steps + 1):
-            # display pressure intensity (ADC_MAX - adc): top=max pressure, bottom=0
             pressure_val = int(ADC_MAX * (1 - i / grid_steps))
             y = mt + i * plot_h / grid_steps
             p.drawText(QRectF(0, y - 8, ml - 4, 16),
@@ -466,14 +595,11 @@ class PressureCurve(QWidget):
         p.drawLine(QPointF(ml, mt), QPointF(ml, mt + plot_h))
 
         # X axis ticks & labels
-        # Window is always MAX_HISTORY wide; latest sample is at the right edge.
-        # We show 6 evenly spaced ticks labelled with the actual sample index.
-        font_x = QFont(p.font().family(), 7)
+        font_x = QFont(p.font().family(), 9)
         p.setFont(font_x)
         p.setPen(axis_color)
         x_ticks = 6
         end_sample   = self._total_samples
-        # before buffer fills: show 0..total; after: show sliding window
         window_size  = min(self._total_samples, MAX_HISTORY)
         start_sample = max(0, end_sample - window_size)
         for ti in range(x_ticks + 1):
@@ -484,7 +610,6 @@ class PressureCurve(QWidget):
             sample_idx = int(start_sample + frac * window_size)
             label = str(max(0, sample_idx))
             p.setPen(axis_color)
-            # last tick: right-align label so it doesn't overflow the plot edge
             if ti == x_ticks:
                 p.drawText(QRectF(tx - 38, mt + plot_h + 5, 38, 14),
                            Qt.AlignRight | Qt.AlignVCenter, label)
@@ -495,21 +620,21 @@ class PressureCurve(QWidget):
                 p.drawText(QRectF(tx - 20, mt + plot_h + 5, 40, 14),
                            Qt.AlignCenter, label)
 
-        # Curves — right-aligned: newest sample always at plot right edge
+        # Curves
         n_pts = max(len(d) for d in self._history) if self._history else 0
         if n_pts < 2:
             p.end()
             return
 
+        font_adc = QFont(p.font().family(), 9)
+        font_adc.setStyleHint(QFont.Monospace)
+
         for ch_idx, hist in enumerate(self._history):
             if len(hist) < 2:
                 continue
             pts   = list(hist)
-            n     = len(pts)
             color = QColor(CH_COLORS[ch_idx])
 
-            # Phase 1 (n < MAX_HISTORY): grows left→right; Phase 2: scrolls, newest pinned right.
-            # Both map to the same formula: j=0 → ml, j=MAX_HISTORY-1 → ml+plot_w.
             def _px(j: int) -> float:
                 return ml + j / (MAX_HISTORY - 1) * plot_w
 
@@ -522,8 +647,6 @@ class PressureCurve(QWidget):
                 else:
                     path.lineTo(px_, py_)
 
-            # Main line only — NoBrush is required: a leftover brush from the
-            # previous endpoint dot would implicitly close and fill this path.
             main_pen = QPen(color, 1.8)
             main_pen.setCapStyle(Qt.RoundCap)
             main_pen.setJoinStyle(Qt.RoundJoin)
@@ -531,14 +654,29 @@ class PressureCurve(QWidget):
             p.setBrush(Qt.NoBrush)
             p.drawPath(path)
 
-            # Endpoint dot at rightmost point
+            # Endpoint dot
             last_v = pts[-1]
             ey = mt + (1 - (ADC_MAX - last_v) / ADC_MAX) * plot_h
+            dot_x = ml + plot_w
             p.setPen(Qt.NoPen)
             p.setBrush(color)
-            p.drawEllipse(QPointF(ml + plot_w, ey), 3, 3)
+            p.drawEllipse(QPointF(dot_x, ey), 3, 3)
 
-        # Legend (top-right) — larger dots and text
+            # ADC value label next to endpoint dot
+            adc_txt = str(last_v)
+            p.setFont(font_adc)
+            fm_adc = p.fontMetrics()
+            txt_w  = fm_adc.horizontalAdvance(adc_txt)
+            lbl_x  = dot_x - txt_w - 7   # draw to the left of the dot
+            lbl_y  = ey - 18              # sit above the dot, away from the curve
+            # Clamp vertically so it stays inside the plot area
+            lbl_y  = max(mt + 1, min(lbl_y, mt + plot_h - 13))
+            adc_col = color.lighter(130) if not is_light else color.darker(130)
+            p.setPen(adc_col)
+            p.drawText(QRectF(lbl_x, lbl_y, txt_w + 2, 13),
+                       Qt.AlignLeft | Qt.AlignVCenter, adc_txt)
+
+        # Legend (top-right of chart area)
         legend_x = ml + plot_w - 130
         legend_y = mt + 4
         font_leg = QFont(p.font().family(), 9)
@@ -762,6 +900,14 @@ class PressurePage(BasePage):
         layout.addWidget(self._title_lbl)
         layout.addStretch()
 
+        self._help_btn = QPushButton("Help")
+        self._help_btn.setObjectName("ph_help_btn")
+        self._help_btn.setMinimumHeight(32)
+        self._help_btn.setCursor(Qt.PointingHandCursor)
+        self._help_btn.setToolTip("Open usage guide")
+        self._help_btn.clicked.connect(self._show_help)
+        layout.addWidget(self._help_btn)
+
         self._kpa_btn = QPushButton("KPa")
         self._kpa_btn.setObjectName("ph_kpa_btn")
         self._kpa_btn.setMinimumHeight(32)
@@ -800,6 +946,27 @@ class PressurePage(BasePage):
         layout.addWidget(view_box)
 
         return header
+
+    @Slot()
+    def _show_help(self):
+        """Open the usage guide HTML in the system default browser.
+
+        Search order:
+          1. exe directory (deployed: help.html sits next to the exe)
+          2. _MEIPASS/docs/ (PyInstaller onefile bundle)
+          3. repo docs/ (development)
+        """
+        import sys
+        candidates = []
+        candidates.append(os.path.join(os.path.dirname(sys.executable), "help.html"))
+        if hasattr(sys, "_MEIPASS"):
+            candidates.append(os.path.join(sys._MEIPASS, "docs", "help.html"))
+        candidates.append(os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "docs", "help.html",
+        ))
+        html_path = next((p for p in candidates if os.path.isfile(p)), candidates[-1])
+        QDesktopServices.openUrl(QUrl.fromLocalFile(html_path))
 
     @Slot()
     def _show_calc_dialog(self):
@@ -882,7 +1049,7 @@ class PressurePage(BasePage):
 
         is_light = self._get_current_theme().lower() == "light"
         self._splitter = QSplitter(Qt.Horizontal)
-        self._splitter.setHandleWidth(6)
+        self._splitter.setHandleWidth(3)
         self._splitter.setObjectName("ph_splitter")
 
         # Left: zone panel (vertical 4-row)
@@ -896,19 +1063,21 @@ class PressurePage(BasePage):
         left_layout.addWidget(self._heatmap, 1)
         self._splitter.addWidget(left_wrap)
 
-        # Right: curve only (alert is now embedded in heatmap rows)
+        # Right: data table + live curve (vertical)
         right_wrap = QFrame()
         right_wrap.setObjectName("ph_right_wrap")
         right_layout = QVBoxLayout(right_wrap)
         right_layout.setContentsMargins(4, 8, 8, 8)
-        right_layout.setSpacing(0)
+        right_layout.setSpacing(6)
 
+        self._table = PressureDataTable(is_light, right_wrap)
         self._curve = PressureCurve(is_light, right_wrap)
-        right_layout.addWidget(self._curve, 1)
+        right_layout.addWidget(self._table, TABLE_CHART_RATIO[0])
+        right_layout.addWidget(self._curve, TABLE_CHART_RATIO[1])
 
         self._splitter.addWidget(right_wrap)
-        self._splitter.setStretchFactor(0, 1)
-        self._splitter.setStretchFactor(1, 2)
+        self._splitter.setStretchFactor(0, HEATMAP_CHART_RATIO[0])
+        self._splitter.setStretchFactor(1, HEATMAP_CHART_RATIO[1])
 
         view_layout.addWidget(self._splitter, 1)
         stack.addWidget(view_frame)
@@ -988,8 +1157,15 @@ class PressurePage(BasePage):
                 background: {'#3f7fd6' if not is_light else '#368cff'};
             }}
             QSplitter#ph_splitter::handle {{
-                background: {'#3c4652' if not is_light else '#c3ccdf'};
-                border-radius: 3px;
+                background: {'#4a5563' if not is_light else '#b8c1cc'};
+                margin: 0 1px;
+                border-radius: 1px;
+            }}
+            QSplitter#ph_splitter::handle:hover {{
+                background: {'#568af2' if not is_light else '#368cff'};
+            }}
+            QSplitter#ph_splitter::handle:pressed {{
+                background: {'#6ea3ff' if not is_light else '#1f7bff'};
             }}
         """)
 
@@ -997,6 +1173,8 @@ class PressurePage(BasePage):
             self._port_card.apply_theme(is_light)
         if hasattr(self, "_heatmap"):
             self._heatmap.apply_theme(is_light)
+        if hasattr(self, "_table"):
+            self._table.apply_theme(is_light)
         if hasattr(self, "_curve"):
             self._curve.apply_theme(is_light)
         if getattr(self, "_calc_dialog", None) is not None:
@@ -1025,6 +1203,7 @@ class PressurePage(BasePage):
     def _clear_view(self):
         if self._view_mode == "view":
             self._curve.clear()
+            self._table.clear()
         else:
             self._console.clear()
 
@@ -1073,10 +1252,9 @@ class PressurePage(BasePage):
         self.show_error("Serial", msg)
 
     def _reset_pressure(self):
-        """Return the display to the no-pressure state (ADC_MAX = 0%)."""
+        """Stop live display; curve and table keep their last-received state."""
         self._last_values = [ADC_MAX] * 4
         self._heatmap.update_values(self._last_values)
-        self._curve.clear()
 
     @Slot(str)
     def _on_line(self, text: str):
@@ -1087,6 +1265,7 @@ class PressurePage(BasePage):
         self._last_values = list(frame.ch)
         self._heatmap.update_values(self._last_values)
         self._curve.push(self._last_values)
+        self._table.update_values(self._last_values, frame.res)
 
     def _append_log(self, text: str):
         sb = self._console.verticalScrollBar()

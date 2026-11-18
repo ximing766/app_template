@@ -22,7 +22,7 @@
     "background": {
         "enabled": true,
         "opacity": 0.44,
-        "current_image": "assets/PIC/D_5.jpg",
+        "current_image": "assets/PIC/D_7.jpg",
         "available_images": [
             "assets/PIC/D_1.jpg",
             "assets/PIC/D_2.jpg",
@@ -37,7 +37,7 @@
             "assets/PIC/L_4.jpg",
             "assets/PIC/L_5.jpg"
         ],
-        "current_index": 4
+        "current_index": 6
     },
     "theme": {
         "current_theme": "dark",
@@ -57,7 +57,7 @@
         }
     },
     "font": {
-        "family": "Lucida Console",
+        "family": "Cascadia Code",
         "size": 10
     },
     "mes": {

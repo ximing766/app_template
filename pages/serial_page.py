@@ -26,12 +26,12 @@ Notes
 import os
 import re
 
-from PySide6.QtCore import Qt, Signal, Slot
-from PySide6.QtGui import QIntValidator
+from PySide6.QtCore import Qt, QUrl, Signal, Slot
+from PySide6.QtGui import QDesktopServices, QIntValidator
 from PySide6.QtWidgets import (
-    QApplication, QButtonGroup, QCheckBox, QComboBox, QDialog,
-    QDialogButtonBox, QFrame, QHBoxLayout, QLabel, QPlainTextEdit,
-    QPushButton, QRadioButton, QStackedWidget, QTextBrowser, QVBoxLayout,
+    QApplication, QButtonGroup, QCheckBox, QComboBox, QFrame,
+    QHBoxLayout, QLabel, QPlainTextEdit,
+    QPushButton, QRadioButton, QStackedWidget, QVBoxLayout,
     QWidget,
 )
 
@@ -390,7 +390,6 @@ class SerialPage(BasePage):
         self._view_mode = "log"  # "log", "radar", or "pdoa"
         self._config_collapsed = False
         self._active_role = None
-        self._help_dialog = None
         # One-click Config flow: remaining steps as (role, mode) pairs.
         self._config_seq = []
         self._config_running = False
@@ -683,80 +682,29 @@ class SerialPage(BasePage):
             self._radar_panel.apply_theme(is_light)
         if hasattr(self, "_pdoa_panel"):
             self._pdoa_panel.apply_theme(is_light)
-        if self._help_dialog is not None:
-            self._style_help_dialog(is_light)
-
-    def _style_help_dialog(self, is_light=None):
-        if self._help_dialog is None:
-            return
-        if is_light is None:
-            is_light = self._get_current_theme().lower() == "light"
-        if is_light:
-            bg, text, muted, border = "#f7f8fa", "#2c3e50", "#5f6b76", "#d5dbe2"
-        else:
-            bg, text, muted, border = "#282c34", "#e8ecf0", "#aeb8c2", "#454c56"
-        self._help_dialog.setFont(self.font())
-        self._help_dialog.setStyleSheet(
-            f"QDialog {{ background-color: {bg}; color: {text}; }}"
-            f"QTextBrowser {{ background-color: {bg}; color: {text}; "
-            f"border: 1px solid {border}; border-radius: 5px; padding: 8px; }}"
-            f"QDialogButtonBox QPushButton {{ color: {text}; border: 1px solid {border}; "
-            "border-radius: 4px; padding: 5px 16px; }"
-            f"QDialogButtonBox QPushButton:hover {{ background: {border}; }}"
-            f"QLabel {{ color: {muted}; }}"
-        )
 
     def _show_help(self):
-        if self._help_dialog is not None:
-            self._help_dialog.show()
-            self._help_dialog.raise_()
-            self._help_dialog.activateWindow()
-            return
+        """Open the usage guide HTML in the system default browser.
 
-        dialog = QDialog(self.window())
-        dialog.setWindowTitle("UWB Ranging Help")
-        dialog.setAttribute(Qt.WA_DeleteOnClose)
-        dialog.setMinimumSize(460, 340)
-        dialog.resize(520, 420)
-        layout = QVBoxLayout(dialog)
-        layout.setContentsMargins(14, 14, 14, 10)
-        layout.setSpacing(10)
-
-        browser = QTextBrowser(dialog)
-        browser.setOpenExternalLinks(False)
-        browser.setHtml(
-            "<h3>UWB Ranging Quick Guide</h3>"
-            "<p><b>1. Select a port</b><br>Choose the board COM port and baud rate(460800). "
-            "Keep the two boards on different ports.</p>"
-            "<p><b>2. PnP</b><br>Configures the board and starts ranging. The console "
-            "closes automatically after setup; the board keeps ranging.</p>"
-            "<p><b>3. Open</b><br>Only listens to the selected port and displays incoming "
-            "log data.</p>"
-            "<p><b>4. View selector</b><br>Choose <b>Log</b>, <b>Radar</b> or <b>PDoA</b>.</p>"
-            "<p><b>5. Quick start</b><br>"
-            "<b>Wired</b> — PnP both Initiator and Responder, then open the Initiator log.<br>"
-            "<b>Wireless</b> — PnP Initiator only (Responder is a wireless device).<br>"
-            "<b>Clear</b> — resets the active view.<br>"
-            "<b>Auto</b> — keeps the log pinned to the newest line.<br>"
-            "<b>Viki</b> — decodes raw UCI traffic (required for Radar and PDoA views).<br>"
-            "<b>▲ / ▼</b> — collapses or expands the board configuration panel.</p>"
-        )
-        layout.addWidget(browser, 1)
-        buttons = QDialogButtonBox(QDialogButtonBox.Close, parent=dialog)
-        buttons.rejected.connect(dialog.close)
-        layout.addWidget(buttons)
-        self._help_dialog = dialog
-        dialog.destroyed.connect(
-            lambda _object=None: setattr(self, "_help_dialog", None)
-        )
-        self._style_help_dialog()
-        dialog.show()
-        dialog.raise_()
-        dialog.activateWindow()
-
-    # ------------------------------------------------------------------
-    # Runners
-    # ------------------------------------------------------------------
+        Search order:
+          1. exe directory (deployed: help.html sits next to the exe)
+          2. _MEIPASS/docs/ (PyInstaller onefile bundle)
+          3. repo docs/ (development)
+        """
+        import sys
+        candidates = []
+        # 1. Next to the running exe / script
+        candidates.append(os.path.join(os.path.dirname(sys.executable), "help.html"))
+        # 2. PyInstaller temp extraction dir
+        if hasattr(sys, "_MEIPASS"):
+            candidates.append(os.path.join(sys._MEIPASS, "docs", "help.html"))
+        # 3. Source tree
+        candidates.append(os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            "docs", "help.html",
+        ))
+        html_path = next((p for p in candidates if os.path.isfile(p)), candidates[-1])
+        QDesktopServices.openUrl(QUrl.fromLocalFile(html_path))
 
     def _init_runners(self):
         for role in ROLE_ORDER:
