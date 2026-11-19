@@ -5,6 +5,30 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>使用说明 — Demonstration App</title>
   <style>
+    /* ── Step list ────────────────────────────────────────────── */
+    ol.steps { list-style: none; padding-left: 0; counter-reset: step; }
+    ol.steps li {
+      counter-increment: step;
+      color: var(--muted);
+      padding: 6px 0 6px 44px;
+      position: relative;
+    }
+    ol.steps li::before {
+      content: counter(step);
+      position: absolute; left: 0; top: 4px;
+      width: 28px; height: 28px; line-height: 28px;
+      border-radius: 50%;
+      background: var(--accent);
+      color: #fff;
+      font-size: 12px; font-weight: 700;
+      text-align: center;
+    }
+    ol.steps li strong { color: var(--text); }
+    ol.steps a { color: var(--accent2); }
+
+    .status-ok   { color: #81c784; font-weight: 700; }
+    .status-warn { color: #ffb74d; font-weight: 700; }
+
     /* ── Reset & Base ─────────────────────────────────────────── */
     *, *::before, *::after { box-sizing: border-box; margin: 0; padding: 0; }
 
@@ -219,6 +243,50 @@
 
     /* ── Scroll-spy highlight ─────────────────────────────────── */
     :target { scroll-margin-top: 24px; }
+
+    /* ── Light theme overrides ───────────────────────────────── */
+    [data-theme="light"] {
+      --bg:        #f3f5f9;
+      --bg2:       #ffffff;
+      --bg3:       #e8ecf3;
+      --border:    rgba(0,0,0,0.09);
+      --text:      #1a2030;
+      --muted:     #5a6478;
+      --accent:    #2563eb;
+      --accent2:   #0284c7;
+      --ch1:       #0284c7;
+      --ch2:       #16a34a;
+      --ch3:       #d97706;
+      --ch4:       #db2777;
+      --tag-bg:    rgba(37,99,235,0.10);
+      --tag-col:   #2563eb;
+      --shadow:    0 4px 24px rgba(0,0,0,0.12);
+    }
+    [data-theme="light"] #sidebar nav a:hover { background: rgba(0,0,0,0.04); }
+    [data-theme="light"] #sidebar nav a.active,
+    [data-theme="light"] #sidebar nav a:focus  { background: rgba(2,132,199,0.08); }
+    [data-theme="light"] .status-ok   { color: #16a34a; }
+    [data-theme="light"] .status-warn { color: #d97706; }
+
+    /* ── Theme toggle button ─────────────────────────────────── */
+    #theme-btn {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin: 14px 20px 0;
+      padding: 6px 12px;
+      border-radius: 20px;
+      border: 1px solid var(--border);
+      background: var(--bg3);
+      color: var(--muted);
+      font-size: 12px;
+      cursor: pointer;
+      transition: background .2s, color .2s, border-color .2s;
+      width: calc(100% - 40px);
+      justify-content: center;
+    }
+    #theme-btn:hover { background: var(--accent); color: #fff; border-color: var(--accent); }
+    #theme-btn .icon { font-size: 14px; line-height: 1; }
   </style>
 </head>
 <body>
@@ -226,7 +294,15 @@
 <!-- ══════════════════ SIDEBAR ══════════════════ -->
 <aside id="sidebar">
   <div class="logo">📖 使用说明</div>
+  <button id="theme-btn" onclick="toggleTheme()">
+    <span class="icon" id="theme-icon">☀️</span>
+    <span id="theme-label">浅色模式</span>
+  </button>
   <nav>
+    <a class="section-link" href="#part0">0. 环境准备</a>
+    <a class="sub-link" href="#p0-ch340">CH340 驱动</a>
+    <a class="sub-link" href="#p0-perl">Perl（Viki 解码）</a>
+
     <a class="section-link" href="#part1">1. 导航栏 (Nav Bar)</a>
     <a class="sub-link" href="#p1-switch">界面切换</a>
     <a class="sub-link" href="#p1-settings">Settings 面板</a>
@@ -249,13 +325,86 @@
 <!-- ══════════════════ CONTENT ══════════════════ -->
 <main id="content">
 
+  <!-- ━━━━━━━━━━━━━━━━━━ PART 0 ━━━━━━━━━━━━━━━━━━ -->
+  <section class="part" id="part0">
+    <h2 class="part-title">0. 环境准备</h2>
+    <p>首次使用前，请确认以下两项已安装。安装完成后无需重启电脑，重新插拔设备即可识别。</p>
+
+    <!-- ── 0.1 CH340 驱动 ── -->
+    <div id="p0-ch340">
+      <h3 class="sub-title">0.1 CH340 串口驱动</h3>
+      <p>压力传感器板和 UWB 开发板均使用 <strong>CH340</strong> USB 转串口芯片。
+         Windows 11 有时已内置该驱动；若插入设备后设备管理器中出现感叹号，或端口下拉框为空，则需手动安装。</p>
+
+      <div class="card">
+        <div class="card-title">安装步骤</div>
+        <ol class="steps">
+          <li>前往沁恒官网下载页：<a href="https://www.wch.cn/downloads/CH341SER_EXE.html" target="_blank">www.wch.cn → CH341SER.EXE</a>（CH340/CH341 通用驱动）。</li>
+          <li>运行下载的 <strong>CH341SER.EXE</strong>，点击「安装」，等待提示"驱动安装成功"。</li>
+          <li>将设备通过 USB 连接电脑，打开设备管理器（<kbd>Win+X</kbd> → 设备管理器），
+              在「端口 (COM 和 LPT)」下应出现 <strong>USB-SERIAL CH340 (COMx)</strong>。</li>
+          <li>打开应用，端口下拉框选择对应的 COM 号即可连接。</li>
+        </ol>
+      </div>
+
+      <div class="card">
+        <div class="card-title">验证方法</div>
+        <ul>
+          <li><span class="status-ok">✓ 正常</span>：设备管理器 → 端口 → 显示「USB-SERIAL CH340 (COMx)」，无感叹号。</li>
+          <li><span class="status-warn">✗ 异常</span>：显示「未知设备」或感叹号 → 重新安装驱动，或更换 USB 数据线（排除供电线）。</li>
+        </ul>
+      </div>
+    </div>
+
+    <!-- ── 0.2 Perl ── -->
+    <div id="p0-perl">
+      <h3 class="sub-title">0.2 Perl（Viki UCI 解码，可选）</h3>
+      <p>UWB Demo 页面的 <strong>Radar</strong> 和 <strong>PDoA</strong> 视图依赖 <code>viki.pl</code> 对 UCI 数据包进行解码。
+         若未安装 Perl，串口仍可正常连接，但 Radar / PDoA 视图将显示原始日志。</p>
+      <p>应用启动时会依次探测以下位置，找到任意一处即可：</p>
+      <ul>
+        <li>系统 PATH 中的 <code>perl.exe</code></li>
+        <li><code>C:\Strawberry\perl\bin\perl.exe</code>（Strawberry Perl 默认安装路径）</li>
+        <li><code>C:\Perl64\bin\perl.exe</code> 或 <code>C:\Perl\bin\perl.exe</code></li>
+        <li>Git for Windows 自带的 <code>&lt;Git 安装目录&gt;\usr\bin\perl.exe</code></li>
+      </ul>
+
+      <div class="card">
+        <div class="card-title">推荐安装方式（二选一）</div>
+        <ol class="steps">
+          <li>
+            <strong>Strawberry Perl</strong>（推荐）：前往
+            <a href="https://strawberryperl.com" target="_blank">strawberryperl.com</a>
+            下载安装包（64-bit MSI），一路默认安装即可，安装后自动添加到 PATH。
+          </li>
+          <li>
+            <strong>Git for Windows</strong>（已安装 Git 的用户）：
+            <a href="https://git-scm.com/download/win" target="_blank">git-scm.com</a>
+            安装时勾选「Use Git from the Windows Command Prompt」，Git 自带的 Perl 会被应用自动检测到，无需额外操作。
+          </li>
+        </ol>
+      </div>
+
+      <div class="card">
+        <div class="card-title">验证方法</div>
+        <ul>
+          <li>打开命令提示符，输入 <code>perl -v</code>，输出版本号则表示安装成功。</li>
+          <li><span class="status-ok">✓ 正常</span>：UWB 页面勾选 Viki 并打开串口后，Radar 视图显示目标点。</li>
+          <li><span class="status-warn">✗ 未安装</span>：Viki 勾选框仍可勾选，但视图退回到原始日志，左上角提示「perl not found」。</li>
+        </ul>
+      </div>
+    </div>
+  </section>
+
+  <hr />
+
   <!-- ━━━━━━━━━━━━━━━━━━ PART 1 ━━━━━━━━━━━━━━━━━━ -->
   <section class="part" id="part1">
     <h2 class="part-title">1. 导航栏 (Nav Bar)</h2>
 
     <!-- 用 settings.png 标注导航栏 -->
     <div class="img-wrap">
-      <img src="resources/images/settings.png" alt="Nav Bar 示意图" />
+      <img src="./settings.png" alt="Nav Bar 示意图" />
 
       <!-- 左侧导航栏整体高亮 -->
       <div class="hl" style="
@@ -288,7 +437,7 @@
 
       <!-- settings.png 再次展示面板内容，标注各控件 -->
       <div class="img-wrap">
-        <img src="resources/images/settings.png" alt="Settings 面板" />
+        <img src="./settings.png" alt="Settings 面板" />
 
         <!-- Settings 面板整体 -->
         <div class="hl" style="
@@ -356,7 +505,7 @@
       <h3 class="sub-title">2.1 顶部工具栏</h3>
 
       <div class="img-wrap">
-        <img src="resources/images/pressure-page.png" alt="顶部工具栏" />
+        <img src="./pressure-page.png" alt="顶部工具栏" />
 
         <!-- 整个顶部 header bar -->
         <div class="hl" style="
@@ -417,7 +566,7 @@
       <h3 class="sub-title">2.2 串口控制组件</h3>
 
       <div class="img-wrap">
-        <img src="resources/images/pressure-page.png" alt="串口控制" />
+        <img src="./pressure-page.png" alt="串口控制" />
 
         <!-- 串口卡整体 -->
         <div class="hl" style="
@@ -481,7 +630,7 @@
       <h3 class="sub-title">2.3 压力热力图</h3>
 
       <div class="img-wrap">
-        <img src="resources/images/pressure-page.png" alt="压力热力图" />
+        <img src="./pressure-page.png" alt="压力热力图" />
 
         <!-- 热力图整体区域 -->
         <div class="hl" style="
@@ -514,7 +663,7 @@
       <h3 class="sub-title">2.4 数据表格</h3>
 
       <div class="img-wrap">
-        <img src="resources/images/pressure-page.png" alt="数据表格" />
+        <img src="./pressure-page.png" alt="数据表格" />
 
         <!-- 数据表格区域 -->
         <div class="hl" style="
@@ -540,7 +689,7 @@
       <h3 class="sub-title">2.5 压力图表</h3>
 
       <div class="img-wrap">
-        <img src="resources/images/pressure-page.png" alt="压力图表" />
+        <img src="./pressure-page.png" alt="压力图表" />
 
         <!-- 曲线图主体 -->
         <div class="hl" style="
@@ -583,7 +732,7 @@
       <h3 class="sub-title">2.6 分隔条 (Splitter)</h3>
 
       <div class="img-wrap">
-        <img src="resources/images/pressure-page.png" alt="分隔条" />
+        <img src="./pressure-page.png" alt="分隔条" />
 
         <!-- 竖向分隔条 -->
         <div class="hl" style="
@@ -616,7 +765,7 @@
       <h3 class="sub-title">3.1 基础配置区域</h3>
 
       <div class="img-wrap">
-        <img src="resources/images/uwb-page.png" alt="UWB 基础配置区域" />
+        <img src="./uwb-page.png" alt="UWB 基础配置区域" />
 
         <!-- 顶部工具栏整体 -->
         <div class="hl" style="
@@ -692,7 +841,7 @@
       <h3 class="sub-title">3.2 串口配置区域</h3>
 
       <div class="img-wrap">
-        <img src="resources/images/uwb-page.png" alt="UWB 串口配置" />
+        <img src="./uwb-page.png" alt="UWB 串口配置" />
 
         <!-- Initiator 卡片 -->
         <div class="hl" style="
@@ -754,7 +903,7 @@
       <h3 class="sub-title">3.3 Radar 展示区域</h3>
 
       <div class="img-wrap">
-        <img src="resources/images/uwb-page.png" alt="Radar 展示区域" />
+        <img src="./uwb-page.png" alt="Radar 展示区域" />
 
         <!-- Radar 视图工具栏 -->
         <div class="hl" style="
@@ -803,7 +952,31 @@
 </main>
 
 <script>
-  // Simple scroll-spy: highlight sidebar links as sections come into view
+  // ── Theme toggle ──────────────────────────────────────────────
+  const DARK  = 'dark';
+  const LIGHT = 'light';
+
+  function applyTheme(theme) {
+    document.documentElement.setAttribute('data-theme', theme);
+    const isDark = theme === DARK;
+    document.getElementById('theme-icon').textContent  = isDark ? '☀️' : '🌙';
+    document.getElementById('theme-label').textContent = isDark ? '浅色模式' : '深色模式';
+    try { localStorage.setItem('help-theme', theme); } catch(e) {}
+  }
+
+  function toggleTheme() {
+    const current = document.documentElement.getAttribute('data-theme') || DARK;
+    applyTheme(current === DARK ? LIGHT : DARK);
+  }
+
+  // Restore saved preference, default to dark
+  (function() {
+    let saved = DARK;
+    try { saved = localStorage.getItem('help-theme') || DARK; } catch(e) {}
+    applyTheme(saved);
+  })();
+
+  // ── Scroll-spy ───────────────────────────────────────────────
   const links = document.querySelectorAll('#sidebar nav a');
   const targets = [];
   links.forEach(a => {
@@ -823,4 +996,5 @@
 </script>
 </body>
 </html>
+
 
