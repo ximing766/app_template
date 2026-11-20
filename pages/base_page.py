@@ -472,10 +472,8 @@ class BasePage(QWidget):
             padding-right: 24px;
             min-height: 18px;
         }}
-        QComboBox:hover {{ border-color: {colors['accent']}; background-color: {colors['bg_btn_hover']}; }}
+
         QComboBox:focus {{ outline: none; }}
-        QComboBox:on {{ background-color: {colors['bg_btn']}; border-color: {colors['accent']}; }}
-        QComboBox:disabled {{ background-color: {colors['bg_btn_disabled']}; color: {colors['text_disabled']}; }}
         QComboBox::drop-down {{
             subcontrol-origin: padding;
             subcontrol-position: center right;
@@ -497,16 +495,6 @@ class BasePage(QWidget):
             font-family: "{font_family}";
             font-size: {font_size}pt;
         }}
-        QComboBox QAbstractItemView {{
-            background-color: {'#f5f7fb' if is_light else '#262c36'};
-            color: {colors['text']};
-            border: 1px solid {colors['border_input']};
-            border-radius: 4px;
-            padding: 2px;
-            outline: 0;
-            selection-background-color: {colors['accent']};
-            selection-color: {colors['text_on_accent']};
-        }}
         /* The popup is a separate top-level view: only ::item rules override the
            native Windows highlight, `selection-background-color` alone does not. */
         QComboBox QAbstractItemView::item {{
@@ -515,14 +503,6 @@ class BasePage(QWidget):
             border-radius: 3px;
             background: transparent;
             color: {colors['text']};
-        }}
-        QComboBox QAbstractItemView::item:hover {{
-            background-color: {colors['bg_btn_hover']};
-            color: {colors['text']};
-        }}
-        QComboBox QAbstractItemView::item:selected {{
-            background-color: {colors['accent']};
-            color: {colors['text_on_accent']};
         }}
 
         /* QGroupBox */
@@ -762,9 +742,6 @@ class BasePage(QWidget):
         for splitter in self.findChildren(QSplitter):
             splitter.setStyleSheet(base_qss)
 
-        # The QComboBox popup is a separate top-level window; the page's
-        # inherited stylesheet cannot reach it.  Stamp each combo's view()
-        # directly so the dropdown colours match the rest of the page.
         popup_bg = '#f5f7fb' if is_light else '#262c36'
         combo_popup_qss = f"""
         QAbstractItemView {{

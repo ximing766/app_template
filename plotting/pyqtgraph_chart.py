@@ -1,18 +1,5 @@
-# -*- coding: utf-8 -*-
-"""Theme-aware live plotting widget built on pyqtgraph.
-
-Usage::
-
-    chart = PyqtgraphChart(title="Voltage", y_label="V", window=250)
-    chart.add_curve("ch1", name="Channel 1", color="#568af2")
-    chart.append("ch1", value=3.31)            # x auto-increments
-    chart.append("ch1", value=3.29, x=ts)
-    chart.clear()
-
-The x range shows at most ``window`` samples and scrolls with new data,
-mirroring :class:`plotting.matplot_chart.MatplotChart`. Only the y axis is
-labelled. Colours follow the app theme via :meth:`PyqtgraphChart.apply_theme`.
-"""
+﻿# -*- coding: utf-8 -*-
+"""Theme-aware live plotting widget built on pyqtgraph."""
 
 from dataclasses import dataclass, field
 from typing import Dict, List, Optional
@@ -20,36 +7,42 @@ from typing import Dict, List, Optional
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
 
-try:  # optional dependency
+try:
     import pyqtgraph as pg
-except Exception:  # pragma: no cover - missing optional dependency
+except Exception:
     pg = None
 
-MAX_POINTS = 5000
+MAX_POINTS    = 5000
+_X_TICK_COUNT = 6
+_Y_TICK_COUNT = 5
+_CURVE_WIDTH  = 2.5
+_DOT_SIZE     = 10
+_LABEL_PX_MIN = 18
 
 PLOT_COLORS = {
-    False: {  # dark — matches base_page.py bg_view dark
-        "background": "#20252e",
-        "axis": "#9aa3b0",
-        "text": "#c3ccdf",
+    False: {
+        "background":    (32, 37, 46, 135),
+        "axis":          "#9aa3b0",
+        "text":          "#c3ccdf",
+        "legend_bg":     (38, 44, 54, 135),
+        "legend_border": "#3a4254",
     },
-    True: {   # light — matches base_page.py bg_view light
-        "background": "#f5f7fb",
-        "axis": "#6b7280",
-        "text": "#2c3e50",
+    True: {
+        "background":    (255, 255, 255, 135),
+        "axis":          "#6b7280",
+        "text":          "#2c3e50",
+        "legend_bg":     (255, 255, 255, 135),
+        "legend_border": "#c8cdd8",
     },
 }
 
 
 @dataclass
 class PlotCurveSpec:
-    """Description of a single plotted series."""
-
     key: str
     name: str = ""
     color: str = "#568af2"
-    width: float = 1.4
-    auto_x: bool = True
+    width: float = _CURVE_WIDTH
     x: List[float] = field(default_factory=list)
     y: List[float] = field(default_factory=list)
 
@@ -57,83 +50,181 @@ class PlotCurveSpec:
         if len(self.y) > max_points:
             extra = len(self.y) - max_points
             del self.y[:extra]
-            if self.x:
-                del self.x[:extra]
+            del self.x[:extra]
 
 
 class PyqtgraphChart(QWidget):
-    """A small wrapper that keeps pyqtgraph usage consistent across pages."""
 
-    def __init__(self, title: str = "",
-                 y_label: str = "", window: int = 250, parent=None):
+    def __init__(self, title: str = "", y_label: str = "",
+                 window: int = 250, parent=None):
         super().__init__(parent)
-        self._curves: Dict[str, PlotCurveSpec] = {}
-        self._plot_items: Dict[str, object] = {}
+        self._curves:     Dict[str, PlotCurveSpec] = {}
+        self._plot_items: Dict[str, object]        = {}
+        self._dot_items:  Dict[str, object]        = {}
+        self._lbl_items:  Dict[str, object]        = {}
         self._sample_index = 0
         self._is_light = False
-        self._window = window   # max visible samples (scrolling x range)
+        self._window = window
 
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(4)
+        layout.setSpacing(0)
 
         if pg is None:
             self._plot = None
-            hint = QLabel(
-                "pyqtgraph is not installed.\n"
-                "Install it with: pip install pyqtgraph"
-            )
+            hint = QLabel("pyqtgraph is not installed.\npip install pyqtgraph")
             hint.setAlignment(Qt.AlignCenter)
             layout.addWidget(hint)
             self._placeholder = hint
-        else:
-            self._placeholder = None
-            pg.setConfigOptions(antialias=True)
-            self._plot = pg.PlotWidget()
-            self._plot.setBackground(PLOT_COLORS[False]["background"])
-            self._plot.showGrid(x=False, y=False)   # no grid
-            # Hide x-axis label; keep y-axis label only
-            self._plot.getPlotItem().getAxis("bottom").setLabel("")
-            self._plot.getPlotItem().getAxis("bottom").showLabel(False)
-            if y_label:
-                self._plot.setLabel("left", y_label)
-            if title:
-                self._plot.setTitle(title, color=PLOT_COLORS[False]["text"])
-            self._plot.getPlotItem().setDownsampling(auto=True, mode="peak")
-            self._plot.getPlotItem().setClipToView(True)
-            self._plot.addLegend(offset=(10, 10))
-            # Fixed visible window, same behaviour as MatplotChart
-            self._plot.setXRange(0, self._window - 1, padding=0)
-            self.setMinimumHeight(280)
-            layout.addWidget(self._plot)
+            return
+
+        self._placeholder = None
+        pg.setConfigOptions(antialias=True, useOpenGL=False)
+
+        from PySide6.QtCore import Qt as _Qt
+        from PySide6.QtGui import QColor
+
+        _bg = QColor(*PLOT_COLORS[False]["background"])
+        self._plot = pg.PlotWidget(background=_bg)
+        self._plot.setAttribute(_Qt.WA_TranslucentBackground, True)
+        self._plot.setStyleSheet("background: transparent;")
+        self._plot.scene().setBackgroundBrush(_Qt.transparent)
+        vp = self._plot.viewport()
+        vp.setAttribute(_Qt.WA_TranslucentBackground, True)
+        vp.setAutoFillBackground(False)
+
+        pi = self._plot.getPlotItem()
+
+        x_axis = pi.getAxis("bottom")
+        x_axis.setLabel("")
+        x_axis.showLabel(False)
+        x_axis.setStyle(tickLength=-5, autoExpandTextSpace=False)
+
+        y_axis = pi.getAxis("left")
+        y_axis.setStyle(tickLength=-5, autoExpandTextSpace=False)
+        if y_label:
+            self._plot.setLabel("left", y_label)
+
+        if title:
+            self._plot.setTitle(title, color=PLOT_COLORS[False]["text"])
+
+        pi.setDownsampling(auto=True, mode="peak")
+        pi.setClipToView(True)
+        self._plot.showGrid(x=False, y=False)
+
+        legend = pi.addLegend(offset=(-12, 12),
+                              labelTextColor=PLOT_COLORS[False]["text"])
+        legend.setBrush(pg.mkBrush(*PLOT_COLORS[False]["legend_bg"]))
+        legend.setPen(pg.mkPen(PLOT_COLORS[False]["legend_border"], width=1))
+
+        self._plot.setXRange(0, self._window - 1, padding=0)
+        self.setMinimumHeight(300)
+        layout.addWidget(self._plot)
 
         self.apply_theme(False)
+
+    # ------------------------------------------------------------------
+    # Private helpers
+    # ------------------------------------------------------------------
+
+    def _nice_step(self, span: float, target_count: int) -> float:
+        if span <= 0:
+            return 1.0
+        raw = span / target_count
+        exp = 10 ** (len(str(int(max(raw, 1)))) - 1)
+        return max(round(raw / exp) * exp, 1.0)
+
+    def _update_x_ticks(self, x_min: float, x_max: float):
+        if self._plot is None:
+            return
+        step = self._nice_step(x_max - x_min, _X_TICK_COUNT)
+        self._plot.getPlotItem().getAxis("bottom").setTickSpacing(
+            major=step, minor=step / 2)
+
+    def _update_y_ticks(self):
+        if self._plot is None:
+            return
+        vb = self._plot.getPlotItem().getViewBox()
+        y_min, y_max = vb.viewRange()[1]
+        step = self._nice_step(y_max - y_min, _Y_TICK_COUNT)
+        self._plot.getPlotItem().getAxis("left").setTickSpacing(
+            major=step, minor=step / 2)
+
+    def _update_tips(self):
+        if self._plot is None or not self._curves:
+            return
+
+        tips = []
+        for key, spec in self._curves.items():
+            if spec.x and spec.y:
+                tips.append((spec.x[-1], spec.y[-1], key))
+        if not tips:
+            return
+
+        vb     = self._plot.getPlotItem().getViewBox()
+        vrange = vb.viewRange()[1]
+        px_h   = vb.height()
+        if px_h > 0 and vrange[1] != vrange[0]:
+            data_min_gap = (vrange[1] - vrange[0]) / px_h * _LABEL_PX_MIN
+        else:
+            data_min_gap = 0.0
+
+        tips.sort(key=lambda t: t[1], reverse=True)
+
+        adjusted_y = [tips[0][1]]
+        for i in range(1, len(tips)):
+            prev_y = adjusted_y[-1]
+            raw_y  = tips[i][1]
+            adjusted_y.append(prev_y - data_min_gap if prev_y - raw_y < data_min_gap else raw_y)
+
+        for i, (x, raw_y, key) in enumerate(tips):
+            dot = self._dot_items.get(key)
+            if dot is not None:
+                dot.setData([x], [raw_y])
+            lbl = self._lbl_items.get(key)
+            if lbl is not None:
+                lbl.setText(f"{raw_y:.1f}")
+                lbl.setPos(x, adjusted_y[i])
+                # Anchor right: label grows leftward from the dot so it
+                # never overflows the right edge of the ViewBox.
+                lbl.setAnchor((1.05, 1.2))
 
     # ------------------------------------------------------------------
     # Curves
     # ------------------------------------------------------------------
 
     def add_curve(self, key: str, name: str = "", color: str = "#568af2",
-                  width: float = 1.4) -> PlotCurveSpec:
-        """Register a curve; returns its spec."""
+                  width: float = _CURVE_WIDTH) -> PlotCurveSpec:
         spec = PlotCurveSpec(key=key, name=name or key, color=color, width=width)
         self._curves[key] = spec
 
         if self._plot is not None:
-            pen = pg.mkPen(color=color, width=width)
+            pen  = pg.mkPen(color=color, width=width, cosmetic=True)
             item = self._plot.plot([], [], pen=pen, name=spec.name)
             self._plot_items[key] = item
+
+            dot = pg.ScatterPlotItem(
+                size=_DOT_SIZE, pen=pg.mkPen(None),
+                brush=pg.mkBrush(color), symbol="o", pxMode=True)
+            self._plot.addItem(dot)
+            self._dot_items[key] = dot
+
+            lbl = pg.TextItem(text="", color=color, anchor=(1.05, 1.2))
+            lbl.setZValue(10)
+            self._plot.addItem(lbl)
+            self._lbl_items[key] = lbl
+
         return spec
 
     def remove_curve(self, key: str):
         spec = self._curves.pop(key, None)
-        item = self._plot_items.pop(key, None)
-        if self._plot is not None and item is not None:
-            self._plot.removeItem(item)
+        for store in (self._plot_items, self._dot_items, self._lbl_items):
+            item = store.pop(key, None)
+            if self._plot is not None and item is not None:
+                self._plot.removeItem(item)
         return spec
 
     def append(self, key: str, value: float, x: Optional[float] = None):
-        """Append one sample to a curve (x auto-increments when omitted)."""
         spec = self._curves.get(key)
         if spec is None:
             spec = self.add_curve(key)
@@ -145,37 +236,44 @@ class PyqtgraphChart(QWidget):
             x = float(x)
             self._sample_index = max(self._sample_index, int(x) + 1)
 
-        spec.x.append(float(x))
+        spec.x.append(x)
         spec.y.append(float(value))
-        # Keep the same rolling window as MatplotChart
         spec.trim(self._window)
 
         item = self._plot_items.get(key)
         if item is not None:
             item.setData(spec.x, spec.y)
 
-        # Scroll the visible x range with the newest sample
         if self._plot is not None:
-            last_x = spec.x[-1] if spec.x else 0.0
+            last_x = spec.x[-1]
             if last_x >= self._window - 1:
-                self._plot.setXRange(last_x - self._window + 1, last_x, padding=0)
+                x_min, x_max = last_x - self._window + 1, last_x
             else:
-                self._plot.setXRange(0, self._window - 1, padding=0)
+                x_min, x_max = 0.0, float(self._window - 1)
+            self._plot.setXRange(x_min, x_max, padding=0)
+            self._update_x_ticks(x_min, x_max)
+            self._update_y_ticks()
+            self._update_tips()
 
     def clear(self):
-        """Drop all samples but keep the curve definitions."""
         for key, spec in self._curves.items():
             spec.x.clear()
             spec.y.clear()
             item = self._plot_items.get(key)
             if item is not None:
                 item.setData([], [])
+            dot = self._dot_items.get(key)
+            if dot is not None:
+                dot.setData([], [])
+            lbl = self._lbl_items.get(key)
+            if lbl is not None:
+                lbl.setText("")
         self._sample_index = 0
         if self._plot is not None:
             self._plot.setXRange(0, self._window - 1, padding=0)
+            self._update_x_ticks(0, self._window - 1)
 
     def clear_curves(self):
-        """Remove every curve from the widget."""
         for key in list(self._curves.keys()):
             self.remove_curve(key)
         self._sample_index = 0
@@ -184,55 +282,68 @@ class PyqtgraphChart(QWidget):
     # Appearance
     # ------------------------------------------------------------------
 
+    def _set_plot_bg(self, rgba: tuple):
+        if self._plot is None:
+            return
+        from PySide6.QtGui import QColor
+        vb = self._plot.getPlotItem().getViewBox()
+        vb.setBackgroundColor(QColor(*rgba))
+
     def apply_theme(self, is_light: bool):
-        """Match the application theme."""
         self._is_light = is_light
         colors = PLOT_COLORS[is_light]
         if self._plot is None:
             if self._placeholder is not None:
                 self._placeholder.setStyleSheet(
-                    f"color: {colors['text']}; background: transparent;"
-                )
+                    f"color: {colors['text']}; background: transparent;")
             return
 
-        self._plot.setBackground(colors["background"])
+        self._set_plot_bg(colors["background"])
+        from PySide6.QtCore import Qt as _Qt
+        self._plot.viewport().setAttribute(_Qt.WA_TranslucentBackground, True)
+        self._plot.viewport().setAutoFillBackground(False)
+        self._plot.scene().setBackgroundBrush(_Qt.transparent)
 
-        axis_color = colors["axis"]
-        plot_item = self._plot.getPlotItem()
-        for name in ("left", "bottom"):
-            axis = plot_item.getAxis(name)
-            axis.setPen(pg.mkPen(axis_color))
-            axis.setTextPen(pg.mkPen(axis_color))
+        axis_pen = pg.mkPen(colors["axis"], width=1)
+        text_pen = pg.mkPen(colors["text"])
+        pi = self._plot.getPlotItem()
 
-        title_label = plot_item.titleLabel
+        for axis_name in ("left", "bottom"):
+            axis = pi.getAxis(axis_name)
+            axis.setPen(axis_pen)
+            axis.setTextPen(text_pen)
+            axis.setStyle(tickFont=None)
+
+        title_label = pi.titleLabel
         if title_label is not None and title_label.text:
             title_label.setText(title_label.text, color=colors["text"])
 
-        legend = plot_item.legend
+        legend = pi.legend
         if legend is not None:
-            for sample, label in legend.items:
+            legend.setBrush(pg.mkBrush(*colors["legend_bg"]))
+            legend.setPen(pg.mkPen(colors["legend_border"], width=1))
+            for _sample, label in legend.items:
                 label.setAttr("color", colors["text"])
                 label.update()
 
     def set_y_range(self, lower: Optional[float], upper: Optional[float]):
-        """Fix the Y range, or re-enable auto ranging when a bound is missing."""
         if self._plot is None:
             return
-        item = self._plot.getPlotItem()
+        pi = self._plot.getPlotItem()
         if lower is None or upper is None:
-            item.getViewBox().enableAutoRange(axis=pg.ViewBox.YAxis, enable=True)
+            pi.getViewBox().enableAutoRange(axis=pg.ViewBox.YAxis, enable=True)
         else:
-            item.setYRange(lower, upper, padding=0)
+            pi.setYRange(lower, upper, padding=0)
 
     def set_x_range(self, lower: Optional[float], upper: Optional[float]):
-        """Fix the X range, or re-enable auto ranging when a bound is missing."""
         if self._plot is None:
             return
-        item = self._plot.getPlotItem()
+        pi = self._plot.getPlotItem()
         if lower is None or upper is None:
-            item.getViewBox().enableAutoRange(axis=pg.ViewBox.XAxis, enable=True)
+            pi.getViewBox().enableAutoRange(axis=pg.ViewBox.XAxis, enable=True)
         else:
-            item.setXRange(lower, upper, padding=0)
+            pi.setXRange(lower, upper, padding=0)
+            self._update_x_ticks(lower, upper)
 
     def reset_view(self):
         if self._plot is not None:

@@ -15,7 +15,6 @@ from PySide6.QtGui import QIcon
 
 from .base_page import BasePage, MyDialog
 from core.constants import APP_NAME, APP_VERSION
-from plotting.matplot_chart import MatplotChart
 from plotting.pyqtgraph_chart import PyqtgraphChart
 
 
@@ -33,7 +32,6 @@ class HomePage(BasePage):
         self._container = None
         self._chart_timer = None
         self._chart_x = 0
-        self._chart_widget: MatplotChart | None = None
         self._live_plot: PyqtgraphChart | None = None
         self._chart_running = True
         super().__init__("home", parent)
@@ -393,44 +391,19 @@ class HomePage(BasePage):
         self._demo_dialog.show_centered(self)
 
     # ------------------------------------------------------------------
-    # Chart group — ScrollingChartWidget + LivePlotWidget side by side
+    # Chart group — PyqtgraphChart live streaming
     # ------------------------------------------------------------------
 
     def _create_chart_group(self) -> QWidget:
         from PySide6.QtWidgets import QSizePolicy
 
-        group = QGroupBox("实时曲线图对比 (MatplotChart  vs  PyqtgraphChart)")
+        group = QGroupBox("实时曲线图 (pyqtgraph)")
         group.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         outer = QVBoxLayout(group)
         outer.setContentsMargins(8, 8, 8, 8)
         outer.setSpacing(4)
 
         is_light = self._get_current_theme().lower() == "light"
-
-        # Header labels row
-        label_row = QHBoxLayout()
-        label_row.setSpacing(10)
-        lbl_left = QLabel("MatplotChart (matplotlib)")
-        lbl_right = QLabel("PyqtgraphChart (pyqtgraph)")
-        for lbl in (lbl_left, lbl_right):
-            lbl.setAlignment(Qt.AlignCenter)
-        label_row.addWidget(lbl_left, 1)
-        label_row.addWidget(lbl_right, 1)
-        outer.addLayout(label_row)
-
-        # Charts row — no nested GroupBoxes
-        charts_row = QHBoxLayout()
-        charts_row.setSpacing(10)
-
-        self._chart_widget = MatplotChart(
-            keys=self._CHART_KEYS,
-            labels=self._CHART_LABELS,
-            colors=self._CHART_COLORS,
-            window=self._CHART_WINDOW,
-            parent=self,
-        )
-        self._chart_widget.apply_theme(is_light)
-        charts_row.addWidget(self._chart_widget, 1)
 
         self._live_plot = PyqtgraphChart(
             title="",
@@ -442,9 +415,7 @@ class HomePage(BasePage):
         self._live_plot.add_curve("ch2", name="Voltage (V)",       color=self._CHART_COLORS[1])
         self._live_plot.add_curve("ch3", name="Current (mA)",      color=self._CHART_COLORS[2])
         self._live_plot.apply_theme(is_light)
-        charts_row.addWidget(self._live_plot, 1)
-
-        outer.addLayout(charts_row, 1)
+        outer.addWidget(self._live_plot, 1)
 
         self._chart_timer = QTimer(self)
         self._chart_timer.setInterval(50)
@@ -459,13 +430,7 @@ class HomePage(BasePage):
         v2 =  3.3  + 0.15 * math.sin(t * 0.9 + 1.0)
         v3 = 120.0 + 30.0 * math.sin(t * 0.6 + 0.5) + 5.0 * math.cos(t * 3.0)
 
-        # One shared x per tick so every curve stays aligned on the same sample
         x = float(self._chart_x)
-
-        self._chart_widget.append("ch1", v1, x=x)
-        self._chart_widget.append("ch2", v2, x=x)
-        self._chart_widget.append("ch3", v3, x=x)
-        self._chart_widget.push()
 
         if self._live_plot is not None:
             self._live_plot.append("ch1", v1, x=x)
@@ -477,8 +442,6 @@ class HomePage(BasePage):
     def apply_base_style(self, theme_name: str = "dark"):
         super().apply_base_style(theme_name)
         is_light = theme_name.lower() == "light"
-        if self._chart_widget is not None:
-            self._chart_widget.apply_theme(is_light=is_light)
         if self._live_plot is not None:
             self._live_plot.apply_theme(is_light=is_light)
 
