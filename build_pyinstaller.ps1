@@ -6,7 +6,7 @@
 .DESCRIPTION
     产物（位于 dist\）：
       - <Name>.exe            主程序（GUI，onefile）
-      - help.html             使用说明页面（快速访问副本，图片引用指向 resources\docs\）
+      - help.html             使用说明页面（图片已内嵌，无外部依赖）
       - resources\
           PnP\                测距脚本与 viki.pl
           uwb_pyhost.exe      内嵌 Python + pyserial 的脚本宿主
@@ -288,13 +288,10 @@ try {
     Remove-Item -Recurse -Force $docsDest -ErrorAction SilentlyContinue
     Copy-Item -Recurse -Force (Join-Path $Root 'docs') $docsDest
 
-    # help.html 副本放在根目录，图片路径改为指向 resources/docs/
+    # help.html 副本放在根目录（图片已内嵌为 base64 data URI，无外部依赖）
     $helpSrc     = Join-Path $Root 'docs/help.html'
     $helpRootDst = Join-Path $guiDir 'help.html'
-    $htmlContent = Get-Content -LiteralPath $helpSrc -Raw -Encoding UTF8
-    # 将 src="./xxx.png" 替换为 src="resources/docs/xxx.png"（源文件用 ./ 开发可直接预览）
-    $htmlContent = $htmlContent -replace 'src="\./([^"]+\.(png|jpg|jpeg|gif|svg|webp))"', 'src="resources/docs/$1"'
-    Set-Content -LiteralPath $helpRootDst -Value $htmlContent -Encoding UTF8
+    Copy-Item -LiteralPath $helpSrc -Destination $helpRootDst -Force
 
     # ------------------------------------------------------------------
     # 7. 自动压缩发布包

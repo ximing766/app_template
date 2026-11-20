@@ -50,6 +50,17 @@ MAX_HISTORY = 300           # samples kept in the ring buffer (~6 s at 50 Hz)
 # ADC full-scale (12-bit MCU typical; adjust if sensor maps differently)
 ADC_MAX = 4095
 
+# ── display mirror constants ──────────────────────────────────────────────────
+# ADC is mirrored: display_adc = ADC_MAX - raw_adc - ADC_REST_OFFSET → 0 at rest.
+# ADC_REST_OFFSET absorbs the circuit bias seen when no pressure is applied
+# (observed ~148–158 on idle channels; set slightly above the highest reading).
+ADC_REST_OFFSET   = 160     # raw ADC counts subtracted before mirroring
+
+# Resistance is shown as-is (high at rest, falls under pressure).
+# When the raw resistance is above RES_OL_THRESHOLD the sensor is idle; show "0.L".
+# Observed idle raw values: ~12000–13500 KΩ → set threshold just below that range.
+RES_OL_THRESHOLD  = 11500   # KΩ — raw values ≥ this are shown as "0.L"
+
 CH_COLORS = ("#4fc3f7", "#81c784", "#ffb74d", "#f06292")   # ch1-ch4
 CH_NAMES  = ("CH1", "CH2", "CH3", "CH4")
 
@@ -481,11 +492,14 @@ class PressureDataTable(QWidget):
             p.setFont(font_val)
             p.setPen(text_value)
             for ci in range(4):
-                if ri == 0:      # Adc
-                    text = str(self._adc[ci])
-                elif ri == 1:    # Res
+                if ri == 0:      # Adc — mirrored + bias removed: 0 at rest
+                    text = str(max(0, ADC_MAX - self._adc[ci] - ADC_REST_OFFSET))
+                elif ri == 1:    # Res — raw value, high→low; "0.L" when idle
                     rv = self._res[ci]
-                    text = "\u2014" if rv == 0 else str(rv)
+                    if rv == 0:
+                        text = "\u2014"
+                    else:
+                        text = "0.L" if rv >= RES_OL_THRESHOLD else str(rv)
                 else:            # Press (kPa)
                     text = self._press[ci]
                 p.drawText(QRectF(label_w + ci * col_w, ry, col_w, rh),
