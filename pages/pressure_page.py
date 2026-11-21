@@ -17,6 +17,7 @@ Bottom  :
 
 import re
 import os
+import time
 from collections import deque
 
 import serial
@@ -31,7 +32,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QFrame,
     QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QRadioButton,
-    QSizePolicy, QSplitter, QStackedWidget, QVBoxLayout, QWidget,
+    QSizePolicy, QSpinBox, QSplitter, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from pages.base_page import BasePage
@@ -51,15 +52,16 @@ MAX_HISTORY = 300           # samples kept in the ring buffer (~6 s at 50 Hz)
 ADC_MAX = 4095
 
 # ── display mirror constants ──────────────────────────────────────────────────
-# ADC is mirrored: display_adc = ADC_MAX - raw_adc - ADC_REST_OFFSET → 0 at rest.
-# ADC_REST_OFFSET absorbs the circuit bias seen when no pressure is applied
-# (observed ~148–158 on idle channels; set slightly above the highest reading).
-ADC_REST_OFFSET   = 160     # raw ADC counts subtracted before mirroring
+ADC_FULL          = ADC_MAX
 
 # Resistance is shown as-is (high at rest, falls under pressure).
 # When the raw resistance is above RES_OL_THRESHOLD the sensor is idle; show "0.L".
 # Observed idle raw values: ~12000–13500 KΩ → set threshold just below that range.
 RES_OL_THRESHOLD  = 11500   # KΩ — raw values ≥ this are shown as "0.L"
+
+# Default voltage-divider resistance used in R = R_div * ADC / (4095 - ADC).
+# Adjustable at runtime via the settings card on the page.
+DEFAULT_R_DIV_KOHM = 510    # KΩ
 
 CH_COLORS = ("#4fc3f7", "#81c784", "#ffb74d", "#f06292")   # ch1-ch4
 CH_NAMES  = ("CH1", "CH2", "CH3", "CH4")
@@ -72,11 +74,25 @@ TABLE_CHART_RATIO = (1, 3)
 # Data table repaint cadence (kept slower than the real-time chart).
 TABLE_REFRESH_INTERVAL_MS = 300
 
-_DATA_RE = re.compile(
-    r"CH1=(\d+)\s+CH2=(\d+)\s+CH3=(\d+)\s+CH4=(\d+)"
-    r"(?:\s+R1=(\d+)\s+R2=(\d+)\s+R3=(\d+)\s+R4=(\d+))?",
-    re.IGNORECASE,
-)
+# ── binary protocol constants ─────────────────────────────────────────────────
+# Frame layout (20 bytes total):
+#   [0]     0xAA          start byte
+#   [1]     0x01          function code
+#   [2:8]   MAC (6 bytes)
+#   [8:10]  data length   = 0x0008 (big-endian)
+#   [10:12] CH1 ADC       big-endian uint16, range 0-4095
+#   [12:14] CH2 ADC
+#   [14:16] CH3 ADC
+#   [16:18] CH4 ADC
+#   [18:20] CRC-16/MODBUS (high byte first), computed over bytes 0-17
+FRAME_LEN      = 20
+FRAME_START    = 0xAA
+FRAME_FUNC     = 0x01
+FRAME_DATA_LEN = 8          # value stored in bytes 8-9
+
+# Hex log batching: emit accumulated log lines at most this often (seconds).
+# Keeps the GUI thread free for painting instead of one append per frame.
+LOG_FLUSH_INTERVAL_S = 0.10
 
 # Theme colour tokens (mirrors serial_page.py pattern)
 CARD_COLORS = {
@@ -105,22 +121,73 @@ _CHEVRON_PATH = os.path.join(
 # ── data model ───────────────────────────────────────────────────────────────
 
 class PressureFrame:
-    """One parsed sensor frame."""
-    __slots__ = ("ch", "res")
+    """One decoded binary sensor frame (ADC values only)."""
+    __slots__ = ("ch",)
 
-    def __init__(self, ch1: int, ch2: int, ch3: int, ch4: int,
-                 r1: int = 0, r2: int = 0, r3: int = 0, r4: int = 0):
-        self.ch  = (ch1, ch2, ch3, ch4)
-        self.res = (r1,  r2,  r3,  r4)
+    def __init__(self, ch1: int, ch2: int, ch3: int, ch4: int):
+        self.ch = (ch1, ch2, ch3, ch4)
 
 
-def parse_pressure_line(line: str) -> "PressureFrame | None":
-    m = _DATA_RE.search(line)
-    if not m:
+def _crc16_modbus(data: bytes) -> int:
+    """CRC-16/MODBUS over *data*."""
+    crc = 0xFFFF
+    for b in data:
+        crc ^= b
+        for _ in range(8):
+            if crc & 0x0001:
+                crc = (crc >> 1) ^ 0xA001
+            else:
+                crc >>= 1
+    return crc
+
+
+def display_adc(raw_adc: int) -> int:
+    """Mirror a raw ADC reading for display: 0 at rest, rising with pressure.
+
+    This is the single source of truth for the mirrored ADC value — the data
+    table, the curve endpoint labels and the plot geometry all use it, so the
+    numbers and the drawn curves can never disagree.
+    """
+    return max(0, ADC_MAX - raw_adc)
+
+
+def adc_fraction(raw_adc: int) -> float:
+    """Normalised display value: 0.0 at rest … 1.0 at full scale."""
+    return max(0.0, min(1.0, display_adc(raw_adc) / ADC_FULL))
+
+
+def adc_to_resistance(adc: int, r_div_kohm: float) -> float:
+    """Convert a raw ADC value to resistance (KΩ) using the voltage-divider formula.
+
+    R = R_div × ADC / (4095 − ADC)
+
+    Returns 0.0 when ADC == 4095 (division by zero / open circuit).
+    """
+    denom = ADC_MAX - adc
+    if denom <= 0:
+        return 0.0
+    return r_div_kohm * adc / denom
+
+
+def parse_binary_frame(data: bytes) -> "PressureFrame | None":
+    """Try to parse one complete 20-byte binary frame from *data*.
+
+    Returns a PressureFrame on success, None on length/header/CRC mismatch.
+    """
+    if len(data) < FRAME_LEN:
         return None
-    r1, r2, r3, r4 = (int(m[i]) if m[i] is not None else 0 for i in (5, 6, 7, 8))
-    return PressureFrame(int(m[1]), int(m[2]), int(m[3]), int(m[4]),
-                         r1, r2, r3, r4)
+    if data[0] != FRAME_START or data[1] != FRAME_FUNC:
+        return None
+    # CRC check: computed over bytes 0-17, stored big-endian in bytes 18-19
+    crc_calc = _crc16_modbus(data[:18])
+    crc_recv = (data[18] << 8) | data[19]
+    if crc_calc != crc_recv:
+        return None
+    ch1 = (data[10] << 8) | data[11]
+    ch2 = (data[12] << 8) | data[13]
+    ch3 = (data[14] << 8) | data[15]
+    ch4 = (data[16] << 8) | data[17]
+    return PressureFrame(ch1, ch2, ch3, ch4)
 
 
 def alert_level(value: int) -> int:
@@ -130,48 +197,93 @@ def alert_level(value: int) -> int:
 # ── serial reader thread ──────────────────────────────────────────────────────
 
 class PressureReader(QThread):
-    """Lightweight serial reader that emits decoded frames and raw lines."""
+    """Binary-frame serial reader.
 
-    line_received  = Signal(str)
-    frame_received = Signal(object)   # PressureFrame
-    error_occurred = Signal(str)
+    Scans the byte stream for FRAME_START (0xAA) and tries to parse a
+    FRAME_LEN-byte frame at every candidate position.  Valid frames are
+    emitted via *frame_received*; every complete frame is also emitted as a
+    hex log line via *hex_line_received*.
+    """
 
-    def __init__(self, port: str, baud: int, parent=None):
+    hex_line_received = Signal(str)    # one formatted hex line per frame
+    frame_received    = Signal(object) # PressureFrame
+    error_occurred    = Signal(str)
+
+    def __init__(self, port: str, baud: int,
+                 r_div_kohm: float = DEFAULT_R_DIV_KOHM, parent=None):
         super().__init__(parent)
-        self._port = port
-        self._baud = baud
-        self._running = False
+        self._port      = port
+        self._baud      = baud
+        self._r_div     = r_div_kohm
+        self._running   = False
+
+    def set_r_div(self, r_div_kohm: float):
+        """Update the divider resistance used for display (thread-safe write)."""
+        self._r_div = r_div_kohm
+
+    def _scan_frames(self, buf: bytearray, pending_hex: "list[str]") -> int:
+        """Scan *buf* for valid frames, emitting each one.
+
+        Returns the number of leading bytes that were fully processed; the
+        caller keeps any remaining tail for the next read.
+        """
+        i = 0
+        while i < len(buf):
+            if buf[i] != FRAME_START:
+                i += 1
+                continue
+            if len(buf) - i < FRAME_LEN:
+                break  # wait for more data
+            candidate = bytes(buf[i:i + FRAME_LEN])
+            frame = parse_binary_frame(candidate)
+            if frame is not None:
+                pending_hex.append(" ".join(f"{b:02X}" for b in candidate))
+                self.frame_received.emit(frame)
+                i += FRAME_LEN
+            else:
+                # Not a valid frame at this position; skip one byte
+                i += 1
+        return i
 
     def run(self):
         self._running = True
         try:
-            ser = serial.Serial(self._port, self._baud, timeout=0.1)
+            # Short timeout: read() returns as soon as any byte arrives, so
+            # frames are forwarded with minimal latency instead of arriving in
+            # 100 ms bursts (which made the heatmap/chart look sluggish).
+            ser = serial.Serial(self._port, self._baud, timeout=0.02)
         except Exception as exc:
             self.error_occurred.emit(str(exc))
             return
 
-        buf = b""
+        buf = bytearray()
+        pending_hex: "list[str]" = []
+        last_flush = time.monotonic()
         try:
             while self._running:
                 try:
-                    chunk = ser.read(256)
+                    waiting = ser.in_waiting
+                    chunk = ser.read(waiting if waiting else 1)
                 except Exception as exc:
                     self.error_occurred.emit(str(exc))
                     break
 
-                if not chunk:
-                    continue
+                if chunk:
+                    buf.extend(chunk)
+                    consumed = self._scan_frames(buf, pending_hex)
+                    del buf[:consumed]
 
-                buf += chunk
-                while b"\n" in buf:
-                    line_bytes, buf = buf.split(b"\n", 1)
-                    line = line_bytes.rstrip(b"\r").decode("utf-8", errors="replace")
-                    if line:
-                        self.line_received.emit(line)
-                        frame = parse_pressure_line(line)
-                        if frame is not None:
-                            self.frame_received.emit(frame)
+                # Flush hex log in batches (~10 Hz) so the GUI thread is not
+                # flooded with one appendPlainText call per frame.
+                now = time.monotonic()
+                if pending_hex and now - last_flush >= LOG_FLUSH_INTERVAL_S:
+                    self.hex_line_received.emit("\n".join(pending_hex))
+                    pending_hex.clear()
+                    last_flush = now
+
         finally:
+            if pending_hex:
+                self.hex_line_received.emit("\n".join(pending_hex))
             try:
                 ser.close()
             except Exception:
@@ -203,7 +315,7 @@ _LEVEL_META = [
 
 
 def _heat_color(value: int) -> QColor:
-    t = max(0.0, min(1.0, (ADC_MAX - value) / ADC_MAX))
+    t = adc_fraction(value)
     for i in range(len(_HEAT_STOPS) - 1):
         t0, c0 = _HEAT_STOPS[i]
         t1, c1 = _HEAT_STOPS[i + 1]
@@ -278,7 +390,7 @@ class PressureHeatmap(QWidget):
 
         for idx in range(4):
             val = self._values[idx]
-            pct = (ADC_MAX - val) / ADC_MAX
+            pct = adc_fraction(val)
 
             ry = self.PAD_Y + idx * (row_h + self.ROW_GAP)
 
@@ -493,7 +605,7 @@ class PressureDataTable(QWidget):
             p.setPen(text_value)
             for ci in range(4):
                 if ri == 0:      # Adc — mirrored + bias removed: 0 at rest
-                    text = str(max(0, ADC_MAX - self._adc[ci] - ADC_REST_OFFSET))
+                    text = str(display_adc(self._adc[ci]))
                 elif ri == 1:    # Res — raw value, high→low; "0.L" when idle
                     rv = self._res[ci]
                     if rv == 0:
@@ -598,10 +710,11 @@ class PressureCurve(QWidget):
         p.setFont(font_ax)
         p.setPen(axis_color)
         for i in range(grid_steps + 1):
-            pressure_val = int(ADC_MAX * (1 - i / grid_steps))
+            # Scale matches the mirrored display value (0 at rest, ADC_FULL at max)
+            axis_val = int(ADC_FULL * (1 - i / grid_steps))
             y = mt + i * plot_h / grid_steps
             p.drawText(QRectF(0, y - 8, ml - 4, 16),
-                       Qt.AlignRight | Qt.AlignVCenter, str(pressure_val))
+                       Qt.AlignRight | Qt.AlignVCenter, str(axis_val))
 
         # Axes
         p.setPen(QPen(axis_color, 0.8))
@@ -655,7 +768,7 @@ class PressureCurve(QWidget):
             path = QPainterPath()
             for j, v in enumerate(pts):
                 px_ = _px(j)
-                py_ = mt + (1 - (ADC_MAX - v) / ADC_MAX) * plot_h
+                py_ = mt + (1 - adc_fraction(v)) * plot_h
                 if j == 0:
                     path.moveTo(px_, py_)
                 else:
@@ -670,14 +783,14 @@ class PressureCurve(QWidget):
 
             # Endpoint dot
             last_v = pts[-1]
-            ey = mt + (1 - (ADC_MAX - last_v) / ADC_MAX) * plot_h
+            ey = mt + (1 - adc_fraction(last_v)) * plot_h
             dot_x = ml + plot_w
             p.setPen(Qt.NoPen)
             p.setBrush(color)
             p.drawEllipse(QPointF(dot_x, ey), 3, 3)
 
-            # ADC value label next to endpoint dot
-            adc_txt = str(last_v)
+            # ADC value label next to endpoint dot (same mirrored value as table)
+            adc_txt = str(display_adc(last_v))
             p.setFont(font_adc)
             fm_adc = p.fontMetrics()
             txt_w  = fm_adc.horizontalAdvance(adc_txt)
@@ -865,6 +978,7 @@ class PressurePage(BasePage):
         self._view_mode = "log"
         self._config_collapsed = False
         self._calc_dialog: "PressureCalcDialog | None" = None
+        self._r_div = float(DEFAULT_R_DIV_KOHM)   # voltage-divider resistance (KΩ)
 
         super().__init__("pressure", parent)
 
@@ -921,6 +1035,24 @@ class PressurePage(BasePage):
         self._help_btn.setToolTip("Open usage guide")
         self._help_btn.clicked.connect(self._show_help)
         layout.addWidget(self._help_btn)
+
+        # Voltage-divider resistance — inline spinner right after Help button
+        self._rdiv_spin = QSpinBox()
+        self._rdiv_spin.setObjectName("ph_rdiv_spin")
+        self._rdiv_spin.setRange(1, 9999)
+        self._rdiv_spin.setValue(DEFAULT_R_DIV_KOHM)
+        self._rdiv_spin.setFixedWidth(72)
+        self._rdiv_spin.setMinimumHeight(32)
+        self._rdiv_spin.setAlignment(Qt.AlignCenter)
+        self._rdiv_spin.setButtonSymbols(QSpinBox.NoButtons)
+        self._rdiv_spin.setToolTip("Voltage-divider resistance\nR = R_div × ADC / (4095 − ADC)")
+        self._rdiv_spin.valueChanged.connect(self._on_rdiv_changed)
+        layout.addWidget(self._rdiv_spin)
+
+        _rdiv_lbl = QLabel("KΩ")
+        _rdiv_lbl.setObjectName("ph_rdiv_lbl")
+        _rdiv_lbl.setStyleSheet(f"color: {colors['muted']}; background: transparent; font-size: 12px;")
+        layout.addWidget(_rdiv_lbl)
 
         self._kpa_btn = QPushButton("KPa")
         self._kpa_btn.setObjectName("ph_kpa_btn")
@@ -1005,7 +1137,7 @@ class PressurePage(BasePage):
         panel.setStyleSheet("#ph_config_panel { background: transparent; }")
         layout = QVBoxLayout(panel)
         layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
+        layout.setSpacing(6)
 
         self._port_card = PressurePortCard(is_light, panel)
         self._port_card.open_requested.connect(self._open_port)
@@ -1185,6 +1317,17 @@ class PressurePage(BasePage):
 
         if hasattr(self, "_port_card"):
             self._port_card.apply_theme(is_light)
+        if hasattr(self, "_rdiv_spin"):
+            colors = CARD_COLORS[is_light]
+            self._rdiv_spin.setStyleSheet(
+                f"QSpinBox#ph_rdiv_spin {{ "
+                f"background: {'rgba(255,255,255,0.08)' if not is_light else 'rgba(0,0,0,0.05)'}; "
+                f"color: {colors['text']}; border: 1px solid {colors['border']}; "
+                "border-radius: 5px; padding: 2px 4px; font-size: 13px; }"
+            )
+            lbl = self.findChild(QLabel, "ph_rdiv_lbl")
+            if lbl:
+                lbl.setStyleSheet(f"color: {colors['muted']}; background: transparent; font-size: 12px;")
         if hasattr(self, "_heatmap"):
             self._heatmap.apply_theme(is_light)
         if hasattr(self, "_table"):
@@ -1227,8 +1370,8 @@ class PressurePage(BasePage):
     def _open_port(self, port: str, baud: int):
         if self._reader is not None:
             return
-        reader = PressureReader(port, baud, self)
-        reader.line_received.connect(self._on_line)
+        reader = PressureReader(port, baud, self._r_div, self)
+        reader.hex_line_received.connect(self._on_hex_line)
         reader.frame_received.connect(self._on_frame)
         reader.error_occurred.connect(self._on_reader_error)
         reader.finished.connect(self._on_reader_finished)
@@ -1270,16 +1413,30 @@ class PressurePage(BasePage):
         self._last_values = [ADC_MAX] * 4
         self._heatmap.update_values(self._last_values)
 
+    @Slot()
+    def _on_rdiv_changed(self):
+        """Apply the new divider resistance from the header spinner."""
+        val = float(self._rdiv_spin.value())
+        if val > 0:
+            self._r_div = val
+            if self._reader is not None:
+                self._reader.set_r_div(val)
+
     @Slot(str)
-    def _on_line(self, text: str):
-        self._append_log(text)
+    def _on_hex_line(self, hex_text: str):
+        self._append_log(hex_text)
 
     @Slot(object)
     def _on_frame(self, frame: PressureFrame):
         self._last_values = list(frame.ch)
         self._heatmap.update_values(self._last_values)
         self._curve.push(self._last_values)
-        self._table.update_values(self._last_values, frame.res)
+        # Compute resistances from ADC using current R_div
+        res = tuple(
+            int(round(adc_to_resistance(adc, self._r_div)))
+            for adc in frame.ch
+        )
+        self._table.update_values(self._last_values, res)
 
     def _append_log(self, text: str):
         sb = self._console.verticalScrollBar()
