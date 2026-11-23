@@ -23,22 +23,21 @@ sensor frame) into a pressure in kPa, using the calibration measured in
 The sensor resistance unit is kΩ (``R1=5724`` → 5724 kΩ).
 ``65535`` (0xFFFF) is the open-circuit / no-sensor sentinel → 0.0 kPa.
 
-Mapping strategy
-----------------
-The FSR characteristic follows a power law  ``P = a · R^b``  in log-log space
-(the calibration data is nearly linear when both axes are logarithmic).  The
-calibrated data only spans a measurement window, not the sensor's full range.
+Mapping model
+-------------
+The FSR characteristic follows a single power law over its whole range::
 
-Inside the calibration window (180–6000 kΩ):
-  Piecewise-linear interpolation reproduces every knot exactly.
+    P = A · R^B
 
-Outside the calibration window (R < 180 or R > 6000):
-  The power-law model ``P = _PL_A · R^_PL_B`` extrapolates continuously,
-  following the sensor's physical behaviour rather than clamping at the edge.
+The coefficients are fitted once at import time by least squares in log-log
+space (``ln P = ln A + B · ln R``) over every calibration knot.  The same
+expression is used everywhere — inside and outside the calibrated window — so
+the mapping is continuous, with no segment boundaries or junction steps.
 
-Special cases:
-  R ≤ 0   → None   (invalid / no reading)
-  R ≥ 65535 (open-circuit sentinel) → 0.0 kPa
+Special cases::
+
+    R ≤ 0      → None   (invalid / no reading)
+    R ≥ 65535  → 0.0    (open-circuit sentinel, overrides the model)
 
 Run ``python tools/pressure_curve.py`` to print the fit and sanity-check the
 mapping.
@@ -66,25 +65,26 @@ _CAL = (
     ( 180.0, 12.02),
 )
 
+# Calibrated span — informational only; the model is not segmented by it.
 _R_LOW  = _CAL[-1][0]   # 180  — lowest calibrated resistance
 _R_HIGH = _CAL[0][0]    # 6000 — highest calibrated resistance
 
+
 # ---------------------------------------------------------------------------
 # Power-law fit  P = A · R^B  (log-log least squares over all knots).
-# Used only for extrapolation outside the calibrated window.
 # ---------------------------------------------------------------------------
 def _fit_power_law_coeffs() -> "tuple[float, float]":
     """Return (A, B) for  P = A · R^B  fitted in log-log space."""
-    n   = len(_CAL)
-    xs  = [math.log(r) for r, _ in _CAL]
-    ys  = [math.log(p) for _, p in _CAL]
-    mx  = sum(xs) / n
-    my  = sum(ys) / n
+    knots = [(r, p) for r, p in _CAL if r > 0 and p > 0]
+    xs = [math.log(r) for r, _ in knots]
+    ys = [math.log(p) for _, p in knots]
+    mx = sum(xs) / len(xs)
+    my = sum(ys) / len(ys)
     sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
     sxx = sum((x - mx) ** 2 for x in xs)
-    B   = sxy / sxx
-    A   = math.exp(my - B * mx)
-    return A, B
+    b = sxy / sxx
+    a = math.exp(my - b * mx)
+    return a, b
 
 
 _PL_A, _PL_B = _fit_power_law_coeffs()   # pre-computed at import time
@@ -94,12 +94,11 @@ _OPEN_CIRCUIT = 65535   # 0xFFFF sentinel transmitted when sensor is absent
 
 
 def res_to_pressure(resistance: "float | None") -> "float | None":
-    """Convert a resistance (kΩ) to pressure (kPa).
+    """Convert a resistance (kΩ) to pressure (kPa) via ``P = A · R^B``.
 
     - ``None`` / ``resistance <= 0`` → ``None``  (no valid reading)
     - ``resistance >= 65535`` (open-circuit) → ``0.0`` kPa
-    - Inside calibration window [180, 6000]: piecewise-linear interpolation
-    - Outside the window (R < 180 or R > 6000): power-law extrapolation
+    - otherwise → ``_PL_A · resistance ** _PL_B``
     """
     if resistance is None or resistance <= 0:
         return None
@@ -108,41 +107,25 @@ def res_to_pressure(resistance: "float | None") -> "float | None":
     if resistance >= _OPEN_CIRCUIT:
         return 0.0
 
-    # --- extrapolate above the calibration window (very light / no load) ---
-    if resistance > _R_HIGH:
-        return _PL_A * (resistance ** _PL_B)
-
-    # --- extrapolate below the calibration window (heavy load) ---
-    if resistance < _R_LOW:
-        return _PL_A * (resistance ** _PL_B)
-
-    # --- interpolate inside the calibration window ---
-    for i in range(1, len(_CAL)):
-        r_hi, p_hi = _CAL[i - 1]
-        r_lo, p_lo = _CAL[i]
-        if r_lo <= resistance <= r_hi:
-            t = (resistance - r_lo) / (r_hi - r_lo)
-            return p_lo + t * (p_hi - p_lo)
-
-    # Unreachable for valid input in [_R_LOW, _R_HIGH]
     return _PL_A * (resistance ** _PL_B)
 
 
 if __name__ == "__main__":
     A, B = _PL_A, _PL_B
-    print(f"Power-law fit (extrapolation model):  P = {A:.4f} · R^{B:.4f}")
-    print(f"Calibration window: {_R_LOW:.0f} – {_R_HIGH:.0f} kΩ  "
+    print(f"Power-law fit:  P = {A:.4f} · R^{B:.4f}")
+    print(f"Calibrated span: {_R_LOW:.0f} – {_R_HIGH:.0f} kΩ  "
           f"({_CAL[-1][1]} – {_CAL[0][1]} kPa)")
     print()
 
-    # Show fit quality inside the window
-    print(f"{'R (kΩ)':>10} {'Measured':>10} {'PowerLaw':>10} {'Error':>8}")
+    # Fit quality at the calibration knots
+    print(f"{'R (kΩ)':>10} {'Measured':>10} {'Model':>10} {'Error':>8} {'Err %':>8}")
     for r, p in _CAL:
         fit = A * r ** B
-        print(f"{r:>10.0f} {p:>10.3f} {fit:>10.3f} {p - fit:>+8.3f}")
+        print(f"{r:>10.0f} {p:>10.3f} {fit:>10.3f} {fit - p:>+8.3f} "
+              f"{(fit - p) / p * 100:>+7.2f}%")
     print()
 
-    # Sanity checks including out-of-range extrapolation
+    # Sanity checks across and beyond the calibrated range
     print("res_to_pressure sanity checks:")
     test_rs = [0, 10, 34, 50, 100, 180, 300, 500, 1000, 3000, 5724,
                6000, 7000, 10000, 20000, 60000, 65535, 70000, None]
@@ -150,13 +133,6 @@ if __name__ == "__main__":
         v = res_to_pressure(r)
         tag = ""
         if r is not None and r > 0:
-            if r >= 65535:
-                tag = "  (open-circuit)"
-            elif r > _R_HIGH:
-                tag = "  (extrapolated, low-load)"
-            elif r < _R_LOW:
-                tag = "  (extrapolated, high-load)"
-            else:
-                tag = "  (interpolated)"
+            tag = "  (open-circuit)" if r >= 65535 else "  (power law)"
         print(f"  res_to_pressure({str(r):>6}) = "
               f"{(f'{v:.4f}' if v is not None else 'None'):>10} kPa{tag}")
