@@ -1,3 +1,39 @@
+<?xml version="1.0" encoding="utf-8"?>
 <resources>
     <string name="app_name">UWB Responder</string>
+
+    <!-- Header / actions -->
+    <string name="scan">Scan</string>
+    <string name="pnp">PnP</string>
+    <string name="clear">Clear</string>
+    <string name="cancel">Cancel</string>
+    <string name="log_title">PnP LOG</string>
+    <string name="device_none">No device selected</string>
+    <string name="open_settings">Open settings</string>
+
+    <!-- Connection state -->
+    <string name="state_idle">Idle</string>
+    <string name="state_connecting">Connecting…</string>
+    <string name="state_connected">Connected</string>
+    <string name="state_disconnected">Disconnected</string>
+
+    <!-- Scan dialog -->
+    <string name="scan_title">Select responder</string>
+    <string name="scan_again">Rescan</string>
+    <string name="scan_idle">Scan stopped</string>
+    <string name="scan_progress">Scanning… %1$d new device(s)</string>
+    <string name="scan_busy">Bluetooth is busy, retrying…</string>
+    <string name="scan_no_adapter">Bluetooth not available</string>
+    <string name="scan_no_permission">Scan permission denied</string>
+
+    <!-- Messages -->
+    <string name="log_ready">Ready. Scan, pick the responder, then press PnP.</string>
+    <string name="select_device_first">Scan and select a device first</string>
+    <string name="not_connected">Not connected yet - wait for the green LED</string>
+    <string name="bluetooth_unsupported">Bluetooth is not supported on this device</string>
+    <string name="bluetooth_off">Bluetooth is off</string>
+    <string name="need_precise_location">Select \"Precise\" location - Bluetooth scanning needs it</string>
+    <string name="need_bluetooth_permission">Nearby devices permission is required</string>
+    <string name="location_off_title">Location is off</string>
+    <string name="location_off_message">Android only returns Bluetooth scan results while location is enabled. Turn it on, then scan again.</string>
 </resources>

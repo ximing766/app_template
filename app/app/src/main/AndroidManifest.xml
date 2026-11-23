@@ -3,8 +3,17 @@
     xmlns:tools="http://schemas.android.com/tools">
 
     <!-- Bluetooth classic (SPP) permissions.
-         API < 31: BLUETOOTH + BLUETOOTH_ADMIN + ACCESS_FINE_LOCATION for discovery.
-         API >= 31: BLUETOOTH_SCAN + BLUETOOTH_CONNECT (runtime granted). -->
+
+         API < 31: BLUETOOTH + BLUETOOTH_ADMIN are install-time; discovery also
+                   needs ACCESS_FINE_LOCATION and location enabled.
+         API >= 31: BLUETOOTH_SCAN + BLUETOOTH_CONNECT are runtime permissions.
+                   BLUETOOTH_SCAN is declared WITHOUT neverForLocation, so the
+                   OS keeps treating scan results as location-derived and only
+                   delivers them when ACCESS_FINE_LOCATION is granted and the
+                   location toggle is on. Capping ACCESS_FINE_LOCATION with
+                   maxSdkVersion="30" (the previous state) made that grant
+                   impossible on Android 12+, so discovery returned nothing
+                   while paired devices still listed. -->
     <uses-permission
         android:name="android.permission.BLUETOOTH"
         android:maxSdkVersion="30" />
@@ -13,12 +22,11 @@
         android:maxSdkVersion="30" />
     <uses-permission
         android:name="android.permission.BLUETOOTH_SCAN"
-        android:usesPermissionFlags="neverForLocation"
         tools:targetApi="s" />
     <uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
-    <uses-permission
-        android:name="android.permission.ACCESS_FINE_LOCATION"
-        android:maxSdkVersion="30" />
+    <!-- Android 12+ rejects a FINE-only location request, so both are declared. -->
+    <uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+    <uses-permission android:name="android.permission.ACCESS_COARSE_LOCATION" />
 
     <uses-feature
         android:name="android.hardware.bluetooth"
