@@ -55,8 +55,6 @@ class ComboSettingCard(QFrame):
 
 
 class SettingsPage(BasePage):
-    background_changed = Signal(str)
-
     def __init__(self, config_manager=None, parent=None):
         self.config_manager = config_manager
         self.user_manager = None
@@ -83,8 +81,6 @@ class SettingsPage(BasePage):
 
         self.theme_card = PushSettingCard(current_theme_display)
         self.theme_card.clicked.connect(self.on_theme_clicked)
-        self.background_card = PushSettingCard("BACKGROUND")
-        self.background_card.clicked.connect(self.cycle_background_image)
 
         fonts = ["Consolas", "Courier New", "Lucida Console", "JetBrains Mono", "Cascadia Code"]
         self.font_card = ComboSettingCard(fonts)
@@ -138,7 +134,6 @@ class SettingsPage(BasePage):
         self.restart_card.clicked.connect(self.restart_application)
 
         content_layout.addWidget(self.theme_card)
-        content_layout.addWidget(self.background_card)
         content_layout.addWidget(opacity_container)
         content_layout.addWidget(self.font_card)
         content_layout.addWidget(font_size_container)
@@ -164,19 +159,6 @@ class SettingsPage(BasePage):
                 self.window().theme_changed()
         except Exception as e:
             self.show_error("Error", f"Failed to change theme: {str(e)}")
-
-    def cycle_background_image(self):
-        if not self.config_manager:
-            return
-        available_images = self.config_manager.get_available_backgrounds()
-        if not available_images:
-            return
-        current_index = self.config_manager.get_background_config().get("current_index", 0)
-        next_index = (current_index + 1) % len(available_images)
-        next_image = available_images[next_index]
-        self.config_manager.set_current_background(next_image)
-        self.config_manager.set_background_enabled(True)
-        self.background_changed.emit(next_image)
 
     def on_opacity_changed(self, value: int):
         if self.config_manager:

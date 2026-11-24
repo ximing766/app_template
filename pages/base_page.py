@@ -356,7 +356,7 @@ class BasePage(QWidget):
                 "bg_input_focus": "rgba(24, 29, 37, 0.95)",
                 "bg_checkbox": "#242a34",
                 "border_checkbox": "#7b879c",
-                "bg_btn": "#46536a",
+                "bg_btn": "#293447",
                 "bg_btn_hover": "#586985",
                 "bg_btn_pressed": "#39465c",
                 "bg_btn_disabled": "#333a45",

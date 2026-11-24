@@ -505,7 +505,6 @@ class MainWindow(QMainWindow):
 
         # Settings page in the right panel
         self.settings_page = SettingsPage(self.config_manager, self)
-        self.settings_page.background_changed.connect(self._on_background_changed)
         self._settings_panel.set_content(self.settings_page)
 
         # Settings toggle lives at the bottom of the nav rail
@@ -579,6 +578,7 @@ class MainWindow(QMainWindow):
 
     def theme_changed(self):
         """Handle theme toggle."""
+        self.background_cache = None
         self._apply_window_style()
         theme_name = self.config_manager.get_theme()
         for page_instance in self.pages.values():
@@ -591,11 +591,6 @@ class MainWindow(QMainWindow):
     # ------------------------------------------------------------------
     # Background
     # ------------------------------------------------------------------
-
-    def _on_background_changed(self, bg_path):
-        self.background_cache = None
-        self._apply_window_style()
-        self.update()
 
     def paintEvent(self, event):
         bg_config = self.config_manager.get_background_config()

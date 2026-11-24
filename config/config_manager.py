@@ -10,7 +10,7 @@
 import json
 import os
 from pathlib import Path
-from typing import Dict, Any, List, Optional
+from typing import Dict, Any, Optional
 
 class ConfigManager:
     """Manages application configuration settings"""
@@ -55,13 +55,10 @@ class ConfigManager:
             "background": {
                 "enabled": True,
                 "opacity": 1.0,
-                "current_image": "backgrounds/default1.jpg",
-                "available_images": [
-                    "backgrounds/default1.jpg",
-                    "backgrounds/default2.jpg",
-                    "backgrounds/default3.jpg"
-                ],
-                "current_index": 0
+                "theme_images": {
+                    "light": "assets/PIC/L_1.jpg",
+                    "dark": "assets/PIC/D_1.jpg"
+                }
             },
             "theme": {
                 "current_theme": "dark",
@@ -195,8 +192,10 @@ class ConfigManager:
         self._save_json_config(self.config_path, self._config)
 
     def get_background_config(self) -> Dict[str, Any]:
-        """Get background configuration"""
-        return self._config.get("background", {}).copy()
+        """Get background configuration with current_image resolved from the theme"""
+        config = self._config.get("background", {}).copy()
+        config["current_image"] = self.get_current_background()
+        return config
 
     def get_background_enabled(self) -> bool:
         """Get background enabled status"""
@@ -221,60 +220,10 @@ class ConfigManager:
         return self._config.get("background", {}).get("opacity", 1.0)
 
     def get_current_background(self) -> Optional[str]:
-        """Get current background image path"""
-        return self._config.get("background", {}).get("current_image")
-
-    def get_available_backgrounds(self) -> List[str]:
-        """Get list of available background images from assets/PIC folder"""
-        assets_pic_dir = Path(__file__).parent.parent / "assets" / "PIC"
-
-        available_images = []
-        if assets_pic_dir.exists():
-            image_extensions = {'.jpg', '.jpeg', '.png', '.bmp', '.gif', '.tiff'}
-
-            for file_path in assets_pic_dir.iterdir():
-                if file_path.is_file() and file_path.suffix.lower() in image_extensions:
-                    relative_path = f"assets/PIC/{file_path.name}"
-                    available_images.append(relative_path)
-
-            available_images.sort()
-
-            if "background" not in self._config:
-                self._config["background"] = {}
-            self._config["background"]["available_images"] = available_images
-
-            current_image = self._config["background"].get("current_image")
-            if not current_image or current_image not in available_images:
-                if available_images:
-                    self._config["background"]["current_image"] = available_images[0]
-                    self._config["background"]["current_index"] = 0
-            else:
-                try:
-                    self._config["background"]["current_index"] = available_images.index(current_image)
-                except ValueError:
-                    self._config["background"]["current_index"] = 0
-
-            self._save_json_config(self.config_path, self._config)
-
-        return available_images
-
-    def set_current_background(self, image_path: str):
-        """Set current background image"""
-        if "background" not in self._config:
-            self._config["background"] = {}
-
-        self._config["background"]["current_image"] = image_path
-
-        available_images = self._config["background"].get("available_images", [])
-        if image_path not in available_images:
-            available_images.append(image_path)
-            self._config["background"]["available_images"] = available_images
-
-        if image_path in available_images:
-            self._config["background"]["current_index"] = available_images.index(image_path)
-
-        self._save_json_config(self.config_path, self._config)
-        return True
+        """Background image bound to the active theme"""
+        theme_images = self._config.get("background", {}).get("theme_images", {})
+        theme = self.get_theme()
+        return theme_images.get(theme) or theme_images.get("dark") or theme_images.get("light")
 
     def get_section(self, name: str) -> Dict[str, Any]:
         """Get a top-level configuration section (empty dict when missing)"""
