@@ -37,6 +37,7 @@ from PySide6.QtWidgets import (
 
 from pages.base_page import BasePage
 from pages.pressure_calc_window import PressureCalcDialog
+from tools.calibrate.calibrate import CalibrateWindow
 from serial_comm.port_scanner import PortScanner
 from serial_comm.serial_config import COMMON_BAUDRATES
 from tools.pressure_curve import res_to_pressure
@@ -978,6 +979,7 @@ class PressurePage(BasePage):
         self._view_mode = "log"
         self._config_collapsed = False
         self._calc_dialog: "PressureCalcDialog | None" = None
+        self._cal_window: "CalibrateWindow | None" = None
         self._r_div = float(DEFAULT_R_DIV_KOHM)   # voltage-divider resistance (KΩ)
 
         super().__init__("pressure", parent)
@@ -1062,6 +1064,14 @@ class PressurePage(BasePage):
         self._kpa_btn.clicked.connect(self._show_calc_dialog)
         layout.addWidget(self._kpa_btn)
 
+        self._fit_btn = QPushButton("Calibrate")
+        self._fit_btn.setObjectName("ph_fit_btn")
+        self._fit_btn.setMinimumHeight(32)
+        self._fit_btn.setCursor(Qt.PointingHandCursor)
+        self._fit_btn.setToolTip("Open power-law calibration window")
+        self._fit_btn.clicked.connect(self._show_cal_window)
+        layout.addWidget(self._fit_btn)
+
         self._collapse_btn = QPushButton("\u25b2")
         self._collapse_btn.setFixedWidth(40)
         self._collapse_btn.setMinimumHeight(32)
@@ -1123,8 +1133,17 @@ class PressurePage(BasePage):
         self._calc_dialog.apply_theme(is_light)
         self._calc_dialog.show_centered(self)
 
+    @Slot()
+    def _show_cal_window(self):
+        is_light = self._get_current_theme().lower() == "light"
+        if self._cal_window is None:
+            self._cal_window = CalibrateWindow(is_light=is_light)
+        self._cal_window.apply_theme(is_light)
+        self._cal_window.show()
+        self._cal_window.raise_()
+        self._cal_window.activateWindow()
+
     def on_deactivate(self):
-        # Close the popup when navigating away from the page.
         if self._calc_dialog is not None:
             self._calc_dialog.close()
 
@@ -1315,6 +1334,8 @@ class PressurePage(BasePage):
             }}
         """)
 
+        if getattr(self, "_cal_window", None) is not None:
+            self._cal_window.apply_theme(is_light)
         if hasattr(self, "_port_card"):
             self._port_card.apply_theme(is_light)
         if hasattr(self, "_rdiv_spin"):
@@ -1431,12 +1452,17 @@ class PressurePage(BasePage):
         self._last_values = list(frame.ch)
         self._heatmap.update_values(self._last_values)
         self._curve.push(self._last_values)
-        # Compute resistances from ADC using current R_div
         res = tuple(
             int(round(adc_to_resistance(adc, self._r_div)))
             for adc in frame.ch
         )
         self._table.update_values(self._last_values, res)
+        # Feed calibration window if open
+        if self._cal_window is not None and self._cal_window.isVisible():
+            from tools.pressure_curve import res_to_pressure
+            res_f = [float(r) for r in res]
+            kpa_f = [res_to_pressure(r) for r in res]
+            self._cal_window.feed_live(res_f, kpa_f)
 
     def _append_log(self, text: str):
         sb = self._console.verticalScrollBar()
