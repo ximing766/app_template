@@ -226,3 +226,4 @@ __marimo__/
 **/aoa_range_tail_*.txt
 **/.gradle/**
 **/.idea/**
+**/.archify/**
