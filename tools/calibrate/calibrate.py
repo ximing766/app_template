@@ -705,18 +705,14 @@ class CalibrateWindow(QWidget):
 
     def _apply_cal(self):
         """Write fitted params to config.json and notify PressurePage."""
-        print(f"[CalibrateWindow._apply_cal] called, _last_fit={self._last_fit}")
         if self._last_fit is None:
-            print("[CalibrateWindow._apply_cal] _last_fit is None, aborting")
             return
         model, params, r2, _locked = self._last_fit
-        print(f"[CalibrateWindow._apply_cal] model={model}, params={params}")
 
         # Persist to config
         try:
             from config.config_manager import ConfigManager
             cm = ConfigManager()
-            print(f"[CalibrateWindow._apply_cal] config path: {cm.config_path}")
             if model == "rational":
                 a, b, c, d = params
                 cm.set_section("pressure", {
@@ -734,7 +730,6 @@ class CalibrateWindow(QWidget):
                     "cal_r2":   r2,
                 })
                 emit_params = {"amp": amp, "expo": expo}
-            print("[CalibrateWindow._apply_cal] config saved OK")
         except Exception as exc:
             import traceback
             traceback.print_exc()
@@ -743,7 +738,6 @@ class CalibrateWindow(QWidget):
                                 f"Could not save to config: {exc}")
             return
 
-        print("[CalibrateWindow._apply_cal] emitting apply_coeffs")
         self.apply_coeffs.emit(model, emit_params)
 
         self._apply_btn.setText("✓ Applied")

@@ -1082,7 +1082,6 @@ class PressurePage(BasePage):
 
         Updates the runtime pressure formula and persists to config.json.
         """
-        print(f"[PressurePage.apply_cal_coeffs] model={model}, params={params}")
         self._cal_model = model
         if model == "rational":
             self._rat_params = (params["a"], params["b"], params["c"], params["d"])
