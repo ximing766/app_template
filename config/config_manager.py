@@ -92,6 +92,18 @@ class ConfigManager:
                 "timeout": 10,
                 "max_retries": 3,
                 "verify_tls": True
+            },
+            "pressure": {
+                "r_div_kohm": 4.7,
+                "cal_model":  "rational",
+                "cal_amp": 3358712.805979,
+                "cal_expo": -3.332918,
+                "cal_r2": 0.893905,
+                "rat_a": 0.0,
+                "rat_b": 0.0,
+                "rat_c": 0.0,
+                "rat_d": 0.0,
+                "rat_r2": 0.0
             }
         }
 

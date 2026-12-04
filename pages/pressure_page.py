@@ -32,12 +32,14 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QApplication, QButtonGroup, QCheckBox, QComboBox, QFrame,
     QHBoxLayout, QLabel, QPlainTextEdit, QPushButton, QRadioButton,
-    QSizePolicy, QSpinBox, QSplitter, QStackedWidget, QVBoxLayout, QWidget,
+    QAbstractSpinBox, QDoubleSpinBox, QSizePolicy, QSpinBox,
+    QSplitter, QStackedWidget, QVBoxLayout, QWidget,
 )
 
 from pages.base_page import BasePage
 from pages.pressure_calc_window import PressureCalcDialog
 from tools.calibrate.calibrate import CalibrateWindow
+from tools.calibrate.verify_window import CalVerifyWindow
 from serial_comm.port_scanner import PortScanner
 from serial_comm.serial_config import COMMON_BAUDRATES
 from tools.pressure_curve import res_to_pressure
@@ -57,12 +59,15 @@ ADC_FULL          = ADC_MAX
 
 # Resistance is shown as-is (high at rest, falls under pressure).
 # When the raw resistance is above RES_OL_THRESHOLD the sensor is idle; show "0.L".
-# Observed idle raw values: ~12000–13500 KΩ → set threshold just below that range.
-RES_OL_THRESHOLD  = 11500   # KΩ — raw values ≥ this are shown as "0.L"
+# Measured idle ADC with R_div=4.7 KΩ:
+#   CH1/CH2 ≈ 4092–4093  → R ≈ 6000–10000 KΩ  (open-circuit / no sensor)
+#   CH3/CH4 ≈ 3932–3945  → R ≈ 114–123 KΩ      (resting, no load)
+# Threshold set to 130 KΩ so all idle readings trigger "0.L".
+RES_OL_THRESHOLD  = 130     # KΩ — raw values ≥ this are shown as "0.L"
 
 # Default voltage-divider resistance used in R = R_div * ADC / (4095 - ADC).
-# Adjustable at runtime via the settings card on the page.
-DEFAULT_R_DIV_KOHM = 510    # KΩ
+# Changed to 4.7 KΩ for mPa-range FSR (was 510 KΩ for kPa-range FSR).
+DEFAULT_R_DIV_KOHM = 4.7    # KΩ
 
 CH_COLORS = ("#4fc3f7", "#81c784", "#ffb74d", "#f06292")   # ch1-ch4
 CH_NAMES  = ("CH1", "CH2", "CH3", "CH4")
@@ -536,10 +541,12 @@ class PressureDataTable(QWidget):
         self._timer.start()
 
     def update_values(self, adc: "list[int]",
-                      res: "tuple[int, int, int, int]" = (0, 0, 0, 0)):
+                      res: "tuple[int, int, int, int]" = (0, 0, 0, 0),
+                      pressure_fn=None):
         self._adc = list(adc)
         self._res = list(res)
-        self._press = [_format_pressure(res_to_pressure(r)) for r in self._res]
+        fn = pressure_fn if pressure_fn is not None else res_to_pressure
+        self._press = [_format_pressure(fn(r)) for r in self._res]
 
     def clear(self):
         self._adc = [0] * 4
@@ -612,7 +619,7 @@ class PressureDataTable(QWidget):
                     if rv == 0:
                         text = "\u2014"
                     else:
-                        text = "0.L" if rv >= RES_OL_THRESHOLD else str(rv)
+                        text = "0.L" if rv >= RES_OL_THRESHOLD else f"{rv:.2f}"
                 else:            # Press (kPa)
                     text = self._press[ci]
                 p.drawText(QRectF(label_w + ci * col_w, ry, col_w, rh),
@@ -979,8 +986,20 @@ class PressurePage(BasePage):
         self._view_mode = "log"
         self._config_collapsed = False
         self._calc_dialog: "PressureCalcDialog | None" = None
-        self._cal_window: "CalibrateWindow | None" = None
-        self._r_div = float(DEFAULT_R_DIV_KOHM)   # voltage-divider resistance (KΩ)
+        self._cal_window:  "CalibrateWindow | None"  = None
+        self._vfy_window:  "CalVerifyWindow | None"  = None
+
+        # Load R_div from config; fall back to the compile-time default
+        saved_rdiv = self._load_rdiv_from_config()
+        self._r_div = float(saved_rdiv if saved_rdiv is not None else DEFAULT_R_DIV_KOHM)
+
+        # Calibration model and coefficients, loaded from config at startup.
+        # None means "not calibrated yet" → fall back to pressure_curve default.
+        cal = self._load_cal_from_config()
+        self._cal_model: str              = cal[0] if cal else "rational"
+        self._cal_amp:   "float | None"   = cal[1] if cal else None
+        self._cal_expo:  "float | None"   = cal[2] if cal else None
+        self._rat_params: "tuple | None"  = cal[3] if cal else None  # (a,b,c,d)
 
         super().__init__("pressure", parent)
 
@@ -991,6 +1010,115 @@ class PressurePage(BasePage):
         app = QApplication.instance()
         if app is not None:
             app.aboutToQuit.connect(self._stop_reader)
+
+    @staticmethod
+    def _load_rdiv_from_config() -> "float | None":
+        """Return the saved R_div from config.json, or None if not set."""
+        try:
+            from config.config_manager import ConfigManager
+            cm = ConfigManager()
+            return cm.get_section("pressure").get("r_div_kohm")
+        except Exception:
+            return None
+
+    def _save_rdiv_to_config(self, value: float):
+        """Persist R_div into config.json under pressure.r_div_kohm."""
+        try:
+            from config.config_manager import ConfigManager
+            cm = ConfigManager()
+            cm.set_section("pressure", {"r_div_kohm": value})
+        except Exception:
+            pass
+
+    @staticmethod
+    def _load_cal_from_config() -> "tuple | None":
+        """Return (model, amp, expo, rat_params) from config, or None if uncalibrated.
+
+        rat_params is (a, b, c, d) for the rational model, or None for power-law.
+        """
+        try:
+            from config.config_manager import ConfigManager
+            sec = ConfigManager().get_section("pressure")
+            model = sec.get("cal_model", "power")
+            if model == "rational":
+                a = sec.get("rat_a")
+                b = sec.get("rat_b")
+                c = sec.get("rat_c")
+                d = sec.get("rat_d")
+                if None not in (a, b, c, d) and any(v != 0 for v in (a, b, c, d)):
+                    return "rational", None, None, (float(a), float(b), float(c), float(d))
+            else:
+                amp  = sec.get("cal_amp")
+                expo = sec.get("cal_expo")
+                if amp is not None and expo is not None:
+                    return "power", float(amp), float(expo), None
+        except Exception:
+            pass
+        return None
+
+    def _save_cal_to_config(self, amp: float, expo: float):
+        """Persist calibration coefficients into config.json."""
+        try:
+            from config.config_manager import ConfigManager
+            ConfigManager().set_section("pressure", {"cal_amp": amp, "cal_expo": expo})
+        except Exception:
+            pass
+
+    def _on_model_changed(self):
+        """User toggled the Power/Rational selector on PressurePage."""
+        for btn in self._model_group.buttons():
+            if btn.isChecked():
+                self._cal_model = btn.property("modelKey")
+                break
+        # Persist the selection so it survives restart
+        try:
+            from config.config_manager import ConfigManager
+            ConfigManager().set_section("pressure", {"cal_model": self._cal_model})
+        except Exception:
+            pass
+
+    def apply_cal_coeffs(self, model: str, params: dict):
+        """Called by CalibrateWindow when the user clicks Apply.
+
+        Updates the runtime pressure formula and persists to config.json.
+        """
+        print(f"[PressurePage.apply_cal_coeffs] model={model}, params={params}")
+        self._cal_model = model
+        if model == "rational":
+            self._rat_params = (params["a"], params["b"], params["c"], params["d"])
+            self._cal_amp    = None
+            self._cal_expo   = None
+        else:
+            self._cal_amp    = params["amp"]
+            self._cal_expo   = params["expo"]
+            self._rat_params = None
+        # sync the selector radio button if it exists
+        if hasattr(self, "_model_btns"):
+            btn = self._model_btns.get(model)
+            if btn and not btn.isChecked():
+                btn.setChecked(True)
+
+    def _res_to_pressure(self, r: "float | None") -> "float | None":
+        """Convert resistance (KΩ) to pressure (kPa).
+
+        Uses the calibrated model when available, otherwise falls back to the
+        built-in pressure_curve formula.
+        """
+        if r is None or r <= 0:
+            return None
+        if self._cal_model == "rational" and self._rat_params is not None:
+            try:
+                a, b, c, d = self._rat_params
+                val = (a + b * r) / (1.0 + c * r + d * r ** 2)
+                return float(val) if val > 0 else None
+            except Exception:
+                return None
+        if self._cal_amp is not None and self._cal_expo is not None:
+            try:
+                return float(self._cal_amp * (r ** self._cal_expo))
+            except Exception:
+                return None
+        return res_to_pressure(r)
 
     # ── UI build ─────────────────────────────────────────────────────────────
 
@@ -1030,23 +1158,17 @@ class PressurePage(BasePage):
         layout.addWidget(self._title_lbl)
         layout.addStretch()
 
-        self._help_btn = QPushButton("Help")
-        self._help_btn.setObjectName("ph_help_btn")
-        self._help_btn.setMinimumHeight(32)
-        self._help_btn.setCursor(Qt.PointingHandCursor)
-        self._help_btn.setToolTip("Open usage guide")
-        self._help_btn.clicked.connect(self._show_help)
-        layout.addWidget(self._help_btn)
-
-        # Voltage-divider resistance — inline spinner right after Help button
-        self._rdiv_spin = QSpinBox()
+        # Voltage-divider resistance (QDoubleSpinBox — values like 4.7 KΩ)
+        self._rdiv_spin = QDoubleSpinBox()
         self._rdiv_spin.setObjectName("ph_rdiv_spin")
-        self._rdiv_spin.setRange(1, 9999)
-        self._rdiv_spin.setValue(DEFAULT_R_DIV_KOHM)
+        self._rdiv_spin.setRange(0.1, 9999.0)
+        self._rdiv_spin.setDecimals(1)
+        self._rdiv_spin.setSingleStep(0.1)
+        self._rdiv_spin.setValue(round(self._r_div, 1))   # use persisted value
         self._rdiv_spin.setFixedWidth(72)
         self._rdiv_spin.setMinimumHeight(32)
         self._rdiv_spin.setAlignment(Qt.AlignCenter)
-        self._rdiv_spin.setButtonSymbols(QSpinBox.NoButtons)
+        self._rdiv_spin.setButtonSymbols(QAbstractSpinBox.NoButtons)
         self._rdiv_spin.setToolTip("Voltage-divider resistance\nR = R_div × ADC / (4095 − ADC)")
         self._rdiv_spin.valueChanged.connect(self._on_rdiv_changed)
         layout.addWidget(self._rdiv_spin)
@@ -1055,6 +1177,30 @@ class PressurePage(BasePage):
         _rdiv_lbl.setObjectName("ph_rdiv_lbl")
         _rdiv_lbl.setStyleSheet(f"color: {colors['muted']}; background: transparent; font-size: 12px;")
         layout.addWidget(_rdiv_lbl)
+
+        # ── model selector (Power / Rational) ─────────────────────────────
+        self._model_group = QButtonGroup(self)
+        self._model_group.setExclusive(True)
+        self._model_btns: "dict[str, QRadioButton]" = {}
+        model_box    = QWidget()
+        model_box.setObjectName("ph_model_box")
+        model_layout = QHBoxLayout(model_box)
+        model_layout.setContentsMargins(0, 0, 0, 0)
+        model_layout.setSpacing(0)
+        for key, label in (("power", "Power"), ("rational", "Rational")):
+            btn = QRadioButton(label)
+            btn.setObjectName("ph_model_radio")
+            btn.setCursor(Qt.PointingHandCursor)
+            btn.setMinimumHeight(32)
+            btn.setProperty("modelKey", key)
+            if key == self._cal_model:
+                btn.setChecked(True)
+            self._model_group.addButton(btn)
+            model_layout.addWidget(btn)
+            self._model_btns[key] = btn
+        self._model_group.buttonClicked.connect(self._on_model_changed)
+        layout.addWidget(model_box)
+        # ──────────────────────────────────────────────────────────────────
 
         self._kpa_btn = QPushButton("KPa")
         self._kpa_btn.setObjectName("ph_kpa_btn")
@@ -1071,6 +1217,22 @@ class PressurePage(BasePage):
         self._fit_btn.setToolTip("Open power-law calibration window")
         self._fit_btn.clicked.connect(self._show_cal_window)
         layout.addWidget(self._fit_btn)
+
+        self._vfy_btn = QPushButton("Verify")
+        self._vfy_btn.setObjectName("ph_vfy_btn")
+        self._vfy_btn.setMinimumHeight(32)
+        self._vfy_btn.setCursor(Qt.PointingHandCursor)
+        self._vfy_btn.setToolTip("Validate fitted curve on new test data")
+        self._vfy_btn.clicked.connect(self._show_vfy_window)
+        layout.addWidget(self._vfy_btn)
+
+        self._help_btn = QPushButton("Help")
+        self._help_btn.setObjectName("ph_help_btn")
+        self._help_btn.setMinimumHeight(32)
+        self._help_btn.setCursor(Qt.PointingHandCursor)
+        self._help_btn.setToolTip("Open usage guide")
+        self._help_btn.clicked.connect(self._show_help)
+        layout.addWidget(self._help_btn)
 
         self._collapse_btn = QPushButton("\u25b2")
         self._collapse_btn.setFixedWidth(40)
@@ -1138,10 +1300,42 @@ class PressurePage(BasePage):
         is_light = self._get_current_theme().lower() == "light"
         if self._cal_window is None:
             self._cal_window = CalibrateWindow(is_light=is_light)
+            self._cal_window.apply_coeffs.connect(self.apply_cal_coeffs)
+        # Sync model from PressurePage each time the window opens
+        self._cal_window.set_model(self._cal_model)
         self._cal_window.apply_theme(is_light)
         self._cal_window.show()
         self._cal_window.raise_()
         self._cal_window.activateWindow()
+
+    @Slot()
+    def _show_vfy_window(self):
+        is_light = self._get_current_theme().lower() == "light"
+        if self._vfy_window is None:
+            self._vfy_window = CalVerifyWindow(is_light=is_light)
+        try:
+            from config.config_manager import ConfigManager
+            sec = ConfigManager().get_section("pressure")
+        except Exception:
+            sec = {}
+        if self._cal_model == "rational" and self._rat_params is not None:
+            cal_r2 = sec.get("rat_r2")
+            self._vfy_window.set_cal_params(
+                None, None, cal_r2=cal_r2,
+                model="rational", rat_params=self._rat_params,
+            )
+        else:
+            amp   = self._cal_amp
+            expo  = self._cal_expo
+            cal_r2 = sec.get("cal_r2")
+            self._vfy_window.set_cal_params(
+                amp, expo, cal_r2=cal_r2,
+                model="power",
+            )
+        self._vfy_window.apply_theme(is_light)
+        self._vfy_window.show()
+        self._vfy_window.raise_()
+        self._vfy_window.activateWindow()
 
     def on_deactivate(self):
         if self._calc_dialog is not None:
@@ -1304,20 +1498,25 @@ class PressurePage(BasePage):
                 color: {'#87919d' if not is_light else '#9aa3ad'};
                 background-color: {'#303740' if not is_light else '#eceff2'};
             }}
-            QRadioButton#ph_view_radio {{
+            QRadioButton#ph_view_radio,
+            QRadioButton#ph_model_radio {{
                 background: transparent; border: none;
-                color: {colors['muted']}; padding: 2px 6px; font-size: 12px;
+                color: {colors['muted']}; padding: 2px 8px; font-size: 12px;
             }}
-            QRadioButton#ph_view_radio:hover {{ color: {colors['text']}; }}
-            QRadioButton#ph_view_radio:checked {{
+            QRadioButton#ph_view_radio:hover,
+            QRadioButton#ph_model_radio:hover {{ color: {colors['text']}; }}
+            QRadioButton#ph_view_radio:checked,
+            QRadioButton#ph_model_radio:checked {{
                 color: {colors['text']}; font-weight: 600;
             }}
-            QRadioButton#ph_view_radio::indicator {{
+            QRadioButton#ph_view_radio::indicator,
+            QRadioButton#ph_model_radio::indicator {{
                 width: 12px; height: 12px; border-radius: 7px;
                 border: 2px solid {'#9aa3b0' if not is_light else '#b6bfc8'};
                 background: transparent;
             }}
-            QRadioButton#ph_view_radio::indicator:checked {{
+            QRadioButton#ph_view_radio::indicator:checked,
+            QRadioButton#ph_model_radio::indicator:checked {{
                 border: 2px solid {'#3f7fd6' if not is_light else '#368cff'};
                 background: {'#3f7fd6' if not is_light else '#368cff'};
             }}
@@ -1338,17 +1537,6 @@ class PressurePage(BasePage):
             self._cal_window.apply_theme(is_light)
         if hasattr(self, "_port_card"):
             self._port_card.apply_theme(is_light)
-        if hasattr(self, "_rdiv_spin"):
-            colors = CARD_COLORS[is_light]
-            self._rdiv_spin.setStyleSheet(
-                f"QSpinBox#ph_rdiv_spin {{ "
-                f"background: {'rgba(255,255,255,0.08)' if not is_light else 'rgba(0,0,0,0.05)'}; "
-                f"color: {colors['text']}; border: 1px solid {colors['border']}; "
-                "border-radius: 5px; padding: 2px 4px; font-size: 13px; }"
-            )
-            lbl = self.findChild(QLabel, "ph_rdiv_lbl")
-            if lbl:
-                lbl.setStyleSheet(f"color: {colors['muted']}; background: transparent; font-size: 12px;")
         if hasattr(self, "_heatmap"):
             self._heatmap.apply_theme(is_light)
         if hasattr(self, "_table"):
@@ -1436,10 +1624,11 @@ class PressurePage(BasePage):
 
     @Slot()
     def _on_rdiv_changed(self):
-        """Apply the new divider resistance from the header spinner."""
+        """Apply the new divider resistance and persist it to config."""
         val = float(self._rdiv_spin.value())
         if val > 0:
             self._r_div = val
+            self._save_rdiv_to_config(val)
             if self._reader is not None:
                 self._reader.set_r_div(val)
 
@@ -1453,16 +1642,16 @@ class PressurePage(BasePage):
         self._heatmap.update_values(self._last_values)
         self._curve.push(self._last_values)
         res = tuple(
-            int(round(adc_to_resistance(adc, self._r_div)))
+            round(adc_to_resistance(adc, self._r_div), 2)
             for adc in frame.ch
         )
-        self._table.update_values(self._last_values, res)
-        # Feed calibration window if open
+        self._table.update_values(self._last_values, res,
+                                  pressure_fn=self._res_to_pressure)
+        # Feed calibration window if open (kPa no longer derived — the
+        # calibration window only consumes resistance; pressure is hand-entered)
         if self._cal_window is not None and self._cal_window.isVisible():
-            from tools.pressure_curve import res_to_pressure
             res_f = [float(r) for r in res]
-            kpa_f = [res_to_pressure(r) for r in res]
-            self._cal_window.feed_live(res_f, kpa_f)
+            self._cal_window.feed_live(res_f)
 
     def _append_log(self, text: str):
         sb = self._console.verticalScrollBar()

@@ -10,7 +10,6 @@
       - resources\
           PnP\                测距脚本与 viki.pl
           uwb_pyhost.exe      内嵌 Python + pyserial 的脚本宿主
-          docs\               完整使用说明（help.html + 配图）
 
     - 自动切换到指定 conda 环境（默认 myenv），用其 Python 运行 PyInstaller。
     - 打包全部背景图与图标等运行资源，不影响任何功能。
@@ -159,7 +158,7 @@ try {
     }
 
     # ------------------------------------------------------------------
-    # 4. 清理 + 组装主程序参数（打包全部资源，含 docs）
+    # 4. 清理 + 组装主程序参数（打包全部资源）
     # ------------------------------------------------------------------
     Write-Host "[3/7] 清理旧构建 ..." -ForegroundColor Cyan
     Remove-Item -Recurse -Force (Join-Path $Root 'dist') -ErrorAction SilentlyContinue
@@ -174,7 +173,6 @@ try {
         '--add-data', ((Join-Path $Root 'assets/images/svg_images') + ';assets/images/svg_images')
         '--add-data', ((Join-Path $Root 'assets/PIC') + ';assets/PIC')
         '--add-data', ((Join-Path $Root 'config/config.json') + ';config')
-        '--add-data', ((Join-Path $Root 'docs') + ';docs')
     )
 
     $excludes = @(
@@ -209,6 +207,8 @@ try {
         '--hidden-import', 'matplotlib.axes'
         '--hidden-import', 'matplotlib.pyplot'
         '--collect-data', 'matplotlib'
+        '--collect-all', 'pyqtgraph'   # pyqtgraph ships icons/fonts as data files
+        '--collect-all', 'openpyxl'    # openpyxl bundles .xlsx template files
     )
     if ($Mode -eq 'onefile') { $pyiArgs += '--onefile' } else { $pyiArgs += '--onedir' }
     if (-not $Upx) { $pyiArgs += '--noupx' }
@@ -283,12 +283,7 @@ try {
     Remove-Item -Recurse -Force $pnpDest -ErrorAction SilentlyContinue
     Copy-Item -Recurse -Force (Join-Path $Root 'PnP') $pnpDest
 
-    # docs/ → resources/docs/
-    $docsDest = Join-Path $resourcesDir 'docs'
-    Remove-Item -Recurse -Force $docsDest -ErrorAction SilentlyContinue
-    Copy-Item -Recurse -Force (Join-Path $Root 'docs') $docsDest
-
-    # help.html 副本放在根目录（图片已内嵌为 base64 data URI，无外部依赖）
+    # help.html 放在根目录（图片已内嵌为 base64 data URI，无外部依赖）
     $helpSrc     = Join-Path $Root 'docs/help.html'
     $helpRootDst = Join-Path $guiDir 'help.html'
     Copy-Item -LiteralPath $helpSrc -Destination $helpRootDst -Force
@@ -337,8 +332,7 @@ try {
     Write-Host "   使用说明 : $helpRootDst" -ForegroundColor Green
     Write-Host "   资源目录 : $resourcesDir" -ForegroundColor Green
     Write-Host "     ├── uwb_pyhost.exe ($hostMb MB)" -ForegroundColor DarkGray
-    Write-Host "     ├── PnP\" -ForegroundColor DarkGray
-    Write-Host "     └── docs\  (help.html + 配图)" -ForegroundColor DarkGray
+    Write-Host "     └── PnP\" -ForegroundColor DarkGray
     Write-Host "   发布 ZIP : $zipPath ($zipMb MB)" -ForegroundColor Green
     Write-Host ""
     Write-Host "说明：" -ForegroundColor Yellow

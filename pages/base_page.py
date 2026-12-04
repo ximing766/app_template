@@ -31,6 +31,22 @@ _CHEVRON_ICON_QSS = (
     f"image: url('{_CHEVRON_ICON_PATH}');"
     if os.path.isfile(_CHEVRON_ICON_PATH) else ""
 )
+_SPIN_UP_ICON_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "assets", "images", "svg_icons", "icon_spin_up.svg",
+).replace("\\", "/")
+_SPIN_UP_ICON_QSS = (
+    f"image: url('{_SPIN_UP_ICON_PATH}');"
+    if os.path.isfile(_SPIN_UP_ICON_PATH) else ""
+)
+_SPIN_DOWN_ICON_PATH = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+    "assets", "images", "svg_icons", "icon_spin_down.svg",
+).replace("\\", "/")
+_SPIN_DOWN_ICON_QSS = (
+    f"image: url('{_SPIN_DOWN_ICON_PATH}');"
+    if os.path.isfile(_SPIN_DOWN_ICON_PATH) else ""
+)
 
 
 class SimpleIconButton(QPushButton):
@@ -350,7 +366,72 @@ class BasePage(QWidget):
             selection-color: #ffffff;
             outline: none;
         }}
-        
+
+        QSpinBox, QDoubleSpinBox {{
+            background-color: {colors['bg_input']};
+            color: {colors['text']};
+            border: 1px solid {colors['border_input']};
+            border-radius: 5px;
+            padding: 3px 6px;
+            selection-background-color: {colors['accent']};
+            selection-color: #ffffff;
+        }}
+        QSpinBox:hover, QDoubleSpinBox:hover {{
+            background-color: {colors['bg_btn_hover']};
+            border-color: {colors['border_input_focus']};
+        }}
+        QSpinBox:focus, QDoubleSpinBox:focus {{
+            border: 1.5px solid {colors['border_input_focus']};
+            background-color: {colors['bg_input_focus']};
+        }}
+        QSpinBox:disabled, QDoubleSpinBox:disabled {{
+            background-color: {colors['bg_btn_pressed']};
+            color: {colors['border_btn']};
+            border-color: {colors['border_input']};
+        }}
+        QSpinBox::up-button, QDoubleSpinBox::up-button {{
+            subcontrol-origin: border;
+            subcontrol-position: top right;
+            width: 18px;
+            border: none;
+            border-left: 1px solid {colors['border_input']};
+            border-bottom: 1px solid {colors['border_input']};
+            border-top-right-radius: 5px;
+            background-color: transparent;
+        }}
+        QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover {{
+            background-color: {colors['bg_btn_hover']};
+        }}
+        QSpinBox::up-button:pressed, QDoubleSpinBox::up-button:pressed {{
+            background-color: {colors['bg_btn_pressed']};
+        }}
+        QSpinBox::down-button, QDoubleSpinBox::down-button {{
+            subcontrol-origin: border;
+            subcontrol-position: bottom right;
+            width: 18px;
+            border: none;
+            border-left: 1px solid {colors['border_input']};
+            border-top: 1px solid {colors['border_input']};
+            border-bottom-right-radius: 5px;
+            background-color: transparent;
+        }}
+        QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {{
+            background-color: {colors['bg_btn_hover']};
+        }}
+        QSpinBox::down-button:pressed, QDoubleSpinBox::down-button:pressed {{
+            background-color: {colors['bg_btn_pressed']};
+        }}
+        QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
+            {_SPIN_UP_ICON_QSS}
+            width: 8px;
+            height: 5px;
+        }}
+        QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
+            {_SPIN_DOWN_ICON_QSS}
+            width: 8px;
+            height: 5px;
+        }}
+
         QSplitter::handle {{
             background-color: {colors['splitter']};
             margin: 1px;

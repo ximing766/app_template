@@ -1,10 +1,15 @@
-"""Calibrate — interactive power-law (P = A·R^B) fitting window.
+"""Calibrate — interactive curve fitting window (power-law or rational model).
 
 Receives live R/kPa data from PressurePage each frame.
 All rows track the same channel (selected globally at the top).
 Click Confirm to freeze a sample as a calibration knot. Frozen knots drive a
-least-squares log-log fit whose curve is drawn in real time. The window
-maintains its own (A, B) pair and never writes back to the pressure_curve module.
+least-squares fit whose curve is drawn in real time.
+
+Models
+------
+Power-law : P = A · R^B            (default; 2 params; needs ≥2 points)
+Rational  : P = (a+b·R)/(1+c·R+d·R²)  (4 params; needs ≥4 points; better fit
+            for strongly non-linear FSR sensors)
 
 Chart backend: pyqtgraph (no matplotlib dependency).
 PlotWidget is created lazily on first showEvent so QApplication exists first.
@@ -12,8 +17,10 @@ All pyqtgraph colour helpers receive plain (r,g,b) tuples — QColor objects are
 NOT passed to pg.mkPen / pg.mkBrush / pg.mkColor because pyqtgraph 0.14 on
 PySide6 rejects them in certain call paths.
 """
+import os
 import sys
-from pathlib import Path
+
+os.environ.setdefault("PYQTGRAPH_QT_LIB", "PySide6")
 
 import numpy as np
 import pyqtgraph as pg
@@ -22,10 +29,14 @@ from PySide6.QtGui import QMouseEvent
 from PySide6.QtWidgets import (
     QApplication, QHBoxLayout, QLabel, QSizePolicy,
     QVBoxLayout, QWidget, QPushButton, QComboBox, QScrollArea, QFrame,
+    QDoubleSpinBox,
 )
 
-sys.path.insert(0, str(Path(__file__).parent))
-import fitting as fit_module
+if __package__:
+    from . import fitting as fit_module
+else:  # standalone run: python tools/calibrate/calibrate.py
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import fitting as fit_module
 
 _DEFAULT_ROWS = 12
 
@@ -111,7 +122,6 @@ class _PointRow(QWidget):
         self._idx      = index
         self._light    = is_light
         self._live_r   = 0.0
-        self._live_kpa = None
         self._lock_r   = None
         self._lock_kpa = None
         self._locked   = False
@@ -124,17 +134,28 @@ class _PointRow(QWidget):
         lay.setSpacing(8)
         self.setFixedHeight(34)
 
+        # Resistance — read-only, mirrors the live sensor reading
         self._r_lbl = QLabel("—")
         self._r_lbl.setFixedWidth(90)
         self._r_lbl.setAlignment(Qt.AlignCenter)
         self._r_lbl.setObjectName("row_r")
         lay.addWidget(self._r_lbl)
 
-        self._kpa_lbl = QLabel("—")
-        self._kpa_lbl.setFixedWidth(80)
-        self._kpa_lbl.setAlignment(Qt.AlignCenter)
-        self._kpa_lbl.setObjectName("row_kpa")
-        lay.addWidget(self._kpa_lbl)
+        # Pressure — user-entered: the actual applied pressure for this point,
+        # NOT derived from the resistance via any formula. This is what makes
+        # the calibration meaningful: an independent (R, P) pair per knot.
+        self._kpa_spin = QDoubleSpinBox()
+        self._kpa_spin.setFixedWidth(100)
+        self._kpa_spin.setAlignment(Qt.AlignCenter)
+        self._kpa_spin.setObjectName("row_kpa_spin")
+        self._kpa_spin.setRange(0.0, 99999.999)
+        self._kpa_spin.setDecimals(3)
+        self._kpa_spin.setSingleStep(0.01)
+        self._kpa_spin.setSuffix(" kPa")
+        self._kpa_spin.setButtonSymbols(QDoubleSpinBox.NoButtons)
+        self._kpa_spin.setSpecialValueText("—")  # 0.0 (the floor) reads as "—"
+        self._kpa_spin.setValue(0.0)
+        lay.addWidget(self._kpa_spin)
 
         lay.addStretch()
 
@@ -150,31 +171,36 @@ class _PointRow(QWidget):
         self._del_btn.clicked.connect(lambda: self.removed.emit(self._idx))
         lay.addWidget(self._del_btn)
 
-    def feed(self, r: float, kpa: "float | None"):
+    def feed(self, r: float, _kpa_ignored=None):
+        """Update the live resistance reading. Pressure is user-entered and
+        is never overwritten here — *_kpa_ignored* exists only so callers can
+        keep passing the sensor-derived value without it taking effect."""
         if self._locked:
             return
-        self._live_r   = r
-        self._live_kpa = kpa
-        self._update_labels()
+        self._live_r = r
+        self._update_r_label()
 
-    def _update_labels(self):
-        r   = self._lock_r   if self._locked else self._live_r
-        kpa = self._lock_kpa if self._locked else self._live_kpa
-        self._r_lbl.setText(f"{r:.0f} KΩ"      if r   else "—")
-        self._kpa_lbl.setText(f"{kpa:.3f} kPa" if kpa is not None else "—")
+    def _update_r_label(self):
+        r = self._lock_r if self._locked else self._live_r
+        self._r_lbl.setText(f"{r:.2f} KΩ" if r else "—")
 
     def _toggle_lock(self):
         if not self._locked:
+            kpa = self._kpa_spin.value()
+            if kpa <= 0.0:
+                return  # require a real pressure entry before locking
             self._lock_r   = self._live_r
-            self._lock_kpa = self._live_kpa
+            self._lock_kpa = kpa
             self._locked   = True
+            self._kpa_spin.setEnabled(False)
             self._ok_btn.setText("Unlock")
         else:
             self._locked   = False
             self._lock_r   = None
             self._lock_kpa = None
+            self._kpa_spin.setEnabled(True)
             self._ok_btn.setText("Confirm")
-        self._update_labels()
+        self._update_r_label()
         self._restyle()
         self.confirmed.emit(self._idx)
 
@@ -205,9 +231,19 @@ class _PointRow(QWidget):
                 border: 1px solid {border};
                 border-radius: 5px;
             }}
-            QLabel#row_r, QLabel#row_kpa {{
+            QLabel#row_r {{
                 color: {tc}; font-size: 12px; background: transparent;
                 border: none; font-family: Consolas, monospace;
+            }}
+        """)
+        self._kpa_spin.setStyleSheet(f"""
+            QDoubleSpinBox#row_kpa_spin {{
+                color: {tc}; font-size: 12px; font-family: Consolas, monospace;
+                background: {t["col_hdr"]}; border: 1px solid {border};
+                border-radius: 4px; padding: 0 4px;
+            }}
+            QDoubleSpinBox#row_kpa_spin:disabled {{
+                color: {tc}; background: transparent; border: none;
             }}
         """)
         self._ok_btn.setStyleSheet(f"""
@@ -231,6 +267,12 @@ class _PointRow(QWidget):
 class CalibrateWindow(QWidget):
     """Frameless, semi-transparent calibration window (pyqtgraph chart)."""
 
+    # Emitted when the user clicks Apply.
+    # Carries (model, params_dict) where:
+    #   model == "power"    -> params = {"amp": float, "expo": float}
+    #   model == "rational" -> params = {"a":float,"b":float,"c":float,"d":float}
+    apply_coeffs = Signal(str, object)
+
     def __init__(self, is_light: bool = False, parent=None):
         super().__init__(parent)
         self.setWindowTitle("Power-Law Calibration")
@@ -240,15 +282,16 @@ class CalibrateWindow(QWidget):
         self.setMinimumSize(760, 440)
 
         self._light      = is_light
+        self._model      = "power"   # "power" | "rational"
         self._rows:  "list[_PointRow]" = []
         self._live_r     = [0.0] * 4
-        self._live_kpa   = [None] * 4
         self._drag_pos:  "QPoint | None" = None
         self._plot_ready = False
 
         self._plot:         "pg.PlotWidget | None" = None
         self._curve_item:   "pg.PlotDataItem | None" = None
         self._scatter_item: "pg.ScatterPlotItem | None" = None
+        self._last_fit:     "tuple | None" = None   # (amp, expo, r2, locked_pts)
 
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
@@ -304,12 +347,20 @@ class CalibrateWindow(QWidget):
 
     # ── external data feed ───────────────────────────────────────────────────
 
-    def feed_live(self, res: "list[float]", kpa: "list[float | None]"):
-        self._live_r   = list(res)
-        self._live_kpa = list(kpa)
+    def feed_live(self, res: "list[float]", kpa: "list[float | None]" = None):
+        """Update the live resistance reading for every unlocked row.
+
+        *kpa* is accepted for call-site compatibility with PressurePage but
+        intentionally ignored: pressure is a value the operator enters by
+        hand (the actual applied pressure), not one derived from resistance
+        through the fixed calibration formula. Feeding that derived value
+        back into the fit would make R² trivially equal to 1 and defeat the
+        purpose of calibrating in the first place.
+        """
+        self._live_r = list(res)
         ch = self._current_ch()
         for row in self._rows:
-            row.feed(self._live_r[ch], self._live_kpa[ch])
+            row.feed(self._live_r[ch])
         self._timer.start(80)
 
     # ── drag ─────────────────────────────────────────────────────────────────
@@ -346,10 +397,11 @@ class CalibrateWindow(QWidget):
         tb_lay = QHBoxLayout(self._titlebar)
         tb_lay.setContentsMargins(14, 0, 8, 0)
         tb_lay.setSpacing(0)
-        self._title_lbl = QLabel("Power-Law Calibration")
+        self._title_lbl = QLabel("Calibration")
         self._title_lbl.setObjectName("cal_title")
         tb_lay.addWidget(self._title_lbl)
         tb_lay.addStretch()
+
         self._close_btn = QPushButton("✕")
         self._close_btn.setObjectName("cal_close")
         self._close_btn.setFixedSize(32, 32)
@@ -410,7 +462,7 @@ class CalibrateWindow(QWidget):
         cb_lay = QHBoxLayout(col_bar)
         cb_lay.setContentsMargins(8, 0, 8, 0)
         cb_lay.setSpacing(8)
-        for txt, w in [("Resistance (KΩ)", 90), ("Pressure (kPa)", 80)]:
+        for txt, w in [("Resistance (KΩ)", 90), ("Pressure (kPa) ✎", 80)]:
             lbl = QLabel(txt)
             lbl.setFixedWidth(w)
             lbl.setAlignment(Qt.AlignCenter)
@@ -449,17 +501,38 @@ class CalibrateWindow(QWidget):
         self._plot_container_lay.setContentsMargins(0, 0, 0, 0)
         right_lay.addWidget(self._plot_container, 1)
 
-        # equation bar
+        # equation bar — formula label + Excel export button
         self._eq_bar = QWidget()
         self._eq_bar.setObjectName("cal_eq_bar")
         self._eq_bar.setFixedHeight(32)
         eq_lay = QHBoxLayout(self._eq_bar)
-        eq_lay.setContentsMargins(10, 0, 10, 0)
+        eq_lay.setContentsMargins(10, 0, 6, 0)
+        eq_lay.setSpacing(8)
         self._eq_lbl = QLabel("")
         self._eq_lbl.setObjectName("cal_eq")
         self._eq_lbl.setTextInteractionFlags(Qt.TextSelectableByMouse)
         self._eq_lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Fixed)
-        eq_lay.addWidget(self._eq_lbl)
+        eq_lay.addWidget(self._eq_lbl, 1)
+
+        self._excel_btn = QPushButton("EXCEL")
+        self._excel_btn.setObjectName("cal_excel_btn")
+        self._excel_btn.setFixedSize(68, 24)
+        self._excel_btn.setCursor(Qt.PointingHandCursor)
+        self._excel_btn.setToolTip("Export calibration report to Excel")
+        self._excel_btn.clicked.connect(self._export_excel)
+        self._excel_btn.setEnabled(False)
+        eq_lay.addWidget(self._excel_btn)
+
+        self._apply_btn = QPushButton("Apply")
+        self._apply_btn.setObjectName("cal_apply_btn")
+        self._apply_btn.setFixedSize(68, 24)
+        self._apply_btn.setCursor(Qt.PointingHandCursor)
+        self._apply_btn.setToolTip(
+            "Write fitted A, B to config and update pressure display")
+        self._apply_btn.clicked.connect(self._apply_cal)
+        self._apply_btn.setEnabled(False)
+        eq_lay.addWidget(self._apply_btn)
+
         right_lay.addWidget(self._eq_bar)
 
         body_lay.addWidget(self._right_panel, 1)
@@ -471,7 +544,21 @@ class CalibrateWindow(QWidget):
     def _on_ch_changed(self):
         ch = self._current_ch()
         for row in self._rows:
-            row.feed(self._live_r[ch], self._live_kpa[ch])
+            row.feed(self._live_r[ch])
+        self._refresh()
+
+    # ── model (set from PressurePage) ────────────────────────────────────────
+
+    def set_model(self, model: str):
+        """Called by PressurePage when opening the window to sync the model."""
+        if model == self._model:
+            return
+        self._model = model
+        need = 4 if model == "rational" else 2
+        self._pts_lbl.setText(f"Calibration Points  (need ≥{need} locked)")
+        self._last_fit = None
+        self._apply_btn.setEnabled(False)
+        self._excel_btn.setEnabled(False)
         self._refresh()
 
     # ── row management ────────────────────────────────────────────────────────
@@ -484,7 +571,7 @@ class CalibrateWindow(QWidget):
         self._rows_lay.insertWidget(self._rows_lay.count() - 1, row)
         self._rows.append(row)
         ch = self._current_ch()
-        row.feed(self._live_r[ch], self._live_kpa[ch])
+        row.feed(self._live_r[ch])
         if refresh:
             self._refresh()
 
@@ -511,7 +598,10 @@ class CalibrateWindow(QWidget):
         if self._plot_ready:
             self._curve_item.setData([], [])
             self._scatter_item.setData([])
+        self._last_fit = None
         self._eq_lbl.setText("")
+        self._excel_btn.setEnabled(False)
+        self._apply_btn.setEnabled(False)
 
     # ── fit & draw ────────────────────────────────────────────────────────────
 
@@ -540,37 +630,333 @@ class CalibrateWindow(QWidget):
         ]
         self._scatter_item.setData(spots)
 
-        # Fit — P = A·R^B  →  R = (P/A)^(1/B)
         xs = np.array(r_pts, dtype=float)
         ys = np.array(p_pts, dtype=float)
-        result = fit_module.power_law_fit(xs, ys) if len(locked) >= 2 else None
+        p_lo = max(1e-4, float(np.min(ys)))
+        p_hi = float(np.max(ys))
 
-        if result is not None:
-            amp, expo = result
-            p_lo   = max(1e-4, float(np.min(ys)))
-            p_hi   = float(np.max(ys))
-            p_eval = np.linspace(p_lo, p_hi, 500)
-            with np.errstate(invalid='ignore', divide='ignore'):
-                r_eval = (p_eval / amp) ** (1.0 / expo)
-            ok = np.isfinite(r_eval) & np.isfinite(p_eval) & (r_eval > 0)
-            self._curve_item.setData(
-                p_eval[ok].tolist() if ok.any() else [],
-                r_eval[ok].tolist() if ok.any() else [],
-            )
-
-            used = (xs > 0) & (ys > 0)
-            r2 = fit_module.r_squared(ys[used], amp * xs[used] ** expo)
-            self._eq_lbl.setText(
-                f"P = {amp:.5g} · R^({expo:.5g})    "
-                f"R² = {r2:.4f}    ({len(locked)} locked pts)"
-            )
-
-            # Clamp axes to locked-point range; prevents R→∞ asymptote
-            self._plot.setXRange(0, max(p_pts) * 1.25, padding=0)
-            self._plot.setYRange(0, max(r_pts) * 1.25, padding=0)
+        if self._model == "rational":
+            # ── rational fit ─────────────────────────────────────────────
+            min_pts = 4
+            result = fit_module.rational_fit(xs, ys) if len(locked) >= min_pts else None
+            if result is not None:
+                a, b, c, d = result
+                # draw curve: sample R over the locked range, evaluate P
+                r_lo = max(1e-4, float(np.min(xs)) * 0.8)
+                r_hi = float(np.max(xs)) * 1.2
+                r_eval = np.linspace(r_lo, r_hi, 500)
+                p_eval = fit_module.rational_eval(r_eval, a, b, c, d)
+                ok = np.isfinite(p_eval) & (p_eval > 0)
+                self._curve_item.setData(
+                    p_eval[ok].tolist() if ok.any() else [],
+                    r_eval[ok].tolist() if ok.any() else [],
+                )
+                used = (xs > 0) & (ys > 0)
+                p_pred = fit_module.rational_eval(xs[used], a, b, c, d)
+                r2 = fit_module.r_squared(ys[used], p_pred)
+                self._eq_lbl.setText(
+                    f"P=(a+b·R)/(1+c·R+d·R²)   "
+                    f"a={a:.4g} b={b:.4g} c={c:.4g} d={d:.4g}   "
+                    f"R²={r2:.6f}   ({len(locked)} locked)"
+                )
+                self._plot.setXRange(0, p_hi * 1.25, padding=0)
+                self._plot.setYRange(0, max(r_pts) * 1.25, padding=0)
+                self._last_fit = ("rational", (a, b, c, d), r2, locked)
+                self._excel_btn.setEnabled(True)
+                self._apply_btn.setEnabled(True)
+            else:
+                self._curve_item.setData([], [])
+                self._eq_lbl.setText(f"Need ≥ {min_pts} locked points  ({len(locked)} so far)")
+                self._last_fit = None
+                self._excel_btn.setEnabled(False)
+                self._apply_btn.setEnabled(False)
         else:
-            self._curve_item.setData([], [])
-            self._eq_lbl.setText(f"Need ≥ 2 locked points  ({len(locked)} so far)")
+            # ── power-law fit ─────────────────────────────────────────────
+            result = fit_module.power_law_fit(xs, ys) if len(locked) >= 2 else None
+            if result is not None:
+                amp, expo = result
+                p_eval = np.linspace(p_lo, p_hi, 500)
+                with np.errstate(invalid="ignore", divide="ignore"):
+                    r_eval = (p_eval / amp) ** (1.0 / expo)
+                ok = np.isfinite(r_eval) & np.isfinite(p_eval) & (r_eval > 0)
+                self._curve_item.setData(
+                    p_eval[ok].tolist() if ok.any() else [],
+                    r_eval[ok].tolist() if ok.any() else [],
+                )
+                used = (xs > 0) & (ys > 0)
+                r2 = fit_module.r_squared(ys[used], amp * xs[used] ** expo)
+                self._eq_lbl.setText(
+                    f"P = {amp:.7g} · R^({expo:.7g})    "
+                    f"R² = {r2:.6f}    ({len(locked)} locked)"
+                )
+                self._plot.setXRange(0, p_hi * 1.25, padding=0)
+                self._plot.setYRange(0, max(r_pts) * 1.25, padding=0)
+                self._last_fit = ("power", (amp, expo), r2, locked)
+                self._excel_btn.setEnabled(True)
+                self._apply_btn.setEnabled(True)
+            else:
+                self._curve_item.setData([], [])
+                self._eq_lbl.setText(f"Need ≥ 2 locked points  ({len(locked)} so far)")
+                self._last_fit = None
+                self._excel_btn.setEnabled(False)
+                self._apply_btn.setEnabled(False)
+
+    # ── apply calibration ─────────────────────────────────────────────────────
+
+    def _apply_cal(self):
+        """Write fitted params to config.json and notify PressurePage."""
+        print(f"[CalibrateWindow._apply_cal] called, _last_fit={self._last_fit}")
+        if self._last_fit is None:
+            print("[CalibrateWindow._apply_cal] _last_fit is None, aborting")
+            return
+        model, params, r2, _locked = self._last_fit
+        print(f"[CalibrateWindow._apply_cal] model={model}, params={params}")
+
+        # Persist to config
+        try:
+            from config.config_manager import ConfigManager
+            cm = ConfigManager()
+            print(f"[CalibrateWindow._apply_cal] config path: {cm.config_path}")
+            if model == "rational":
+                a, b, c, d = params
+                cm.set_section("pressure", {
+                    "cal_model": "rational",
+                    "rat_a": a, "rat_b": b, "rat_c": c, "rat_d": d,
+                    "rat_r2": r2,
+                })
+                emit_params = {"a": a, "b": b, "c": c, "d": d}
+            else:
+                amp, expo = params
+                cm.set_section("pressure", {
+                    "cal_model": "power",
+                    "cal_amp":  amp,
+                    "cal_expo": expo,
+                    "cal_r2":   r2,
+                })
+                emit_params = {"amp": amp, "expo": expo}
+            print("[CalibrateWindow._apply_cal] config saved OK")
+        except Exception as exc:
+            import traceback
+            traceback.print_exc()
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.warning(self, "Apply failed",
+                                f"Could not save to config: {exc}")
+            return
+
+        print("[CalibrateWindow._apply_cal] emitting apply_coeffs")
+        self.apply_coeffs.emit(model, emit_params)
+
+        self._apply_btn.setText("✓ Applied")
+        self._apply_btn.setEnabled(False)
+        QTimer.singleShot(2000, lambda: (
+            self._apply_btn.setText("Apply"),
+            self._apply_btn.setEnabled(self._last_fit is not None),
+        ))
+
+    # ── Excel export ──────────────────────────────────────────────────────────
+
+    def _export_excel(self):
+        """Export calibration report to an Excel file via openpyxl."""
+        if self._last_fit is None:
+            return
+        model, params, r2, locked = self._last_fit
+
+        import datetime
+        try:
+            import openpyxl
+            from openpyxl.styles import (
+                Font, PatternFill, Alignment, Border, Side,
+            )
+            from openpyxl.utils import get_column_letter
+        except ImportError:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.warning(self, "Missing dependency",
+                                "openpyxl is required for Excel export.\n"
+                                "Install it with:  pip install openpyxl")
+            return
+
+        from PySide6.QtWidgets import QFileDialog
+        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+        default_name = f"calibration_report_{ts}.xlsx"
+        path, _ = QFileDialog.getSaveFileName(
+            self, "Save Calibration Report", default_name,
+            "Excel Files (*.xlsx)")
+        if not path:
+            return
+
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Calibration Report"
+
+        # ── colour palette ────────────────────────────────────────────────────
+        C_HDR_BG   = "1F3864"   # dark navy
+        C_HDR_FG   = "FFFFFF"
+        C_SUB_BG   = "2E75B6"   # medium blue
+        C_SUB_FG   = "FFFFFF"
+        C_EVEN_BG  = "DCE6F1"
+        C_ODD_BG   = "FFFFFF"
+        C_ACCENT   = "1F4E79"
+        C_RES_FG   = "1F4E79"   # blue for resistance
+        C_KPA_FG   = "833C00"   # brown for pressure
+
+        thin = Side(border_style="thin", color="BFBFBF")
+        med  = Side(border_style="medium", color="4472C4")
+        border_thin = Border(left=thin, right=thin, top=thin, bottom=thin)
+        border_med  = Border(left=med,  right=med,  top=med,  bottom=med)
+
+        def hdr_cell(ws, row, col, value, wide=False):
+            c = ws.cell(row=row, column=col, value=value)
+            c.font      = Font(bold=True, color=C_HDR_FG, size=11)
+            c.fill      = PatternFill("solid", fgColor=C_HDR_BG)
+            c.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
+            c.border    = border_med
+            return c
+
+        def sub_cell(ws, row, col, value):
+            c = ws.cell(row=row, column=col, value=value)
+            c.font      = Font(bold=True, color=C_SUB_FG, size=10)
+            c.fill      = PatternFill("solid", fgColor=C_SUB_BG)
+            c.alignment = Alignment(horizontal="center", vertical="center")
+            c.border    = border_thin
+            return c
+
+        def val_cell(ws, row, col, value, num_fmt=None, color=None, bold=False):
+            c = ws.cell(row=row, column=col, value=value)
+            c.font      = Font(color=color or "000000", bold=bold, size=10)
+            c.alignment = Alignment(horizontal="center", vertical="center")
+            c.border    = border_thin
+            bg = C_EVEN_BG if (row % 2 == 0) else C_ODD_BG
+            c.fill = PatternFill("solid", fgColor=bg)
+            if num_fmt:
+                c.number_format = num_fmt
+            return c
+
+        # ── ROW 1-2: fit parameters block ─────────────────────────────────────
+        ws.merge_cells("A1:B1")
+        hdr_cell(ws, 1, 1, "Model")
+        ws.merge_cells("C1:D1")
+        hdr_cell(ws, 1, 3, "Formula")
+        ws.merge_cells("E1:F1")
+        hdr_cell(ws, 1, 5, "Fit Quality")
+        ws.row_dimensions[1].height = 20
+
+        ws.merge_cells("A2:B2")
+        cm_a2 = ws["A2"]
+        ws.merge_cells("C2:D2")
+        cm_c2 = ws["C2"]
+        if model == "rational":
+            ra, rb, rc, rd = params
+            cm_a2.value = "P = (a+b\u00b7R)/(1+c\u00b7R+d\u00b7R\u00b2)"
+            cm_c2.value = f"a={ra:.6g}  b={rb:.6g}  c={rc:.6g}  d={rd:.6g}"
+        else:
+            amp, expo = params
+            cm_a2.value = "P = A \u00b7 R^B"
+            cm_c2.value = f"P = {amp:.7g} \u00b7 R^({expo:.7g})"
+        for cell in (cm_a2, cm_c2):
+            cell.font      = Font(bold=True, size=11 if cell is cm_a2 else 10,
+                                  color=C_ACCENT if cell is cm_a2 else "833C00")
+            cell.alignment = Alignment(horizontal="center", vertical="center")
+            cell.border    = border_thin
+        ws.merge_cells("E2:F2")
+        cm_e2 = ws["E2"]
+        cm_e2.value         = r2
+        cm_e2.number_format = "0.000000"
+        cm_e2.font          = Font(bold=True, size=10,
+                                   color="375623" if r2 >= 0.99 else "9C0006")
+        cm_e2.alignment     = Alignment(horizontal="center", vertical="center")
+        cm_e2.border        = border_thin
+        ws.row_dimensions[2].height = 22
+
+        # ── ROW 3: parameter detail sub-headers ───────────────────────────────
+        r_pts = [pt[0] for pt in locked]
+        p_pts = [pt[1] for pt in locked]
+        if model == "rational":
+            param_hdrs = ["a", "b", "c", "d", "R\u00b2 (det. coeff.)", "N points"]
+            ra, rb, rc, rd = params
+            param_vals = [
+                (ra, "0.000000"), (rb, "0.000000"),
+                (rc, "0.000000"), (rd, "0.000000"),
+                (r2, "0.000000"), (len(locked), "0"),
+            ]
+        else:
+            amp, expo = params
+            param_hdrs = ["A (amplitude)", "B (exponent)",
+                          "R\u00b2 (det. coeff.)", "N points",
+                          "R range (K\u03a9)", "P range (kPa)"]
+            param_vals = [
+                (amp,  "0.000000"), (expo, "0.000000"),
+                (r2,   "0.000000"), (len(locked), "0"),
+                (f"{min(r_pts):.0f} \u2013 {max(r_pts):.0f}", None),
+                (f"{min(p_pts):.4f} \u2013 {max(p_pts):.4f}", None),
+            ]
+        for ci, lbl in enumerate(param_hdrs, start=1):
+            sub_cell(ws, 3, ci, lbl)
+        ws.row_dimensions[3].height = 20
+        for ci, (v, fmt) in enumerate(param_vals, start=1):
+            cell = val_cell(ws, 4, ci, v, fmt)
+            cell.font = Font(bold=False, size=10)
+        ws.row_dimensions[4].height = 18
+
+        # ── ROW 6: data table header ──────────────────────────────────────────
+        for ci, lbl in enumerate(["#", "Resistance (K\u03a9)",
+                                   "Pressure (kPa)", "P_model (kPa)",
+                                   "Residual (kPa)", "Error (%)"], start=1):
+            hdr_cell(ws, 6, ci, lbl)
+        ws.row_dimensions[6].height = 20
+
+        # ── ROW 7+: data rows ─────────────────────────────────────────────────
+        for i, (r_v, p_v) in enumerate(zip(r_pts, p_pts), start=1):
+            row = 6 + i
+            if model == "rational":
+                ra, rb, rc, rd = params
+                p_model = float(fit_module.rational_eval(
+                    np.array([r_v]), ra, rb, rc, rd)[0])
+            else:
+                amp, expo = params
+                p_model = amp * (r_v ** expo)
+            resid   = p_v - p_model
+            err_pct = (resid / p_v * 100) if p_v != 0 else 0.0
+
+            val_cell(ws, row, 1, i)
+            cell = val_cell(ws, row, 2, r_v, "0.0")
+            cell.font = Font(color=C_RES_FG, size=10)
+            cell = val_cell(ws, row, 3, p_v, "0.0000")
+            cell.font = Font(color=C_KPA_FG, size=10)
+            val_cell(ws, row, 4, p_model, "0.0000")
+            cell = val_cell(ws, row, 5, resid, "0.0000")
+            if abs(resid) > 0.05 * p_v:
+                cell.font = Font(color="9C0006", bold=True, size=10)
+            val_cell(ws, row, 6, err_pct / 100, "0.00%")
+            ws.row_dimensions[row].height = 16
+
+        # ── auto column widths ────────────────────────────────────────────────
+        # Walk every populated cell and measure the rendered text length.
+        col_min_w = {i: 8 for i in range(1, 7)}   # sane floor per column
+        for row_cells in ws.iter_rows():
+            for cell in row_cells:
+                if cell.value is None or cell.column > 6:
+                    continue
+                # Approximate character width; number_format adds ~2 chars
+                raw = str(cell.value)
+                nf  = cell.number_format or ""
+                extra = 2 if nf and nf not in ("General", "@") else 0
+                length = max(len(raw) + extra, 10)
+                col_min_w[cell.column] = max(col_min_w.get(cell.column, 8), length)
+
+        for col_idx, width in col_min_w.items():
+            ws.column_dimensions[get_column_letter(col_idx)].width = min(width + 2, 36)
+
+        # Freeze rows above data table
+        ws.freeze_panes = "A7"
+
+        try:
+            wb.save(path)
+            from PySide6.QtGui import QDesktopServices
+            from PySide6.QtCore import QUrl
+            QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+        except Exception as exc:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.warning(self, "Export failed", str(exc))
 
     # ── theme ─────────────────────────────────────────────────────────────────
 
@@ -668,6 +1054,30 @@ class CalibrateWindow(QWidget):
             QLabel#cal_eq {{
                 font-size: 11px; color: {t["subtext"]};
                 background: transparent; font-family: Consolas, monospace;
+            }}
+            QPushButton#cal_excel_btn {{
+                background: {"#1e3a5f" if not is_light else "#2f6fd0"};
+                color: #ffffff; border: none; border-radius: 4px;
+                font-size: 11px; font-weight: 600; padding: 2px 6px;
+            }}
+            QPushButton#cal_excel_btn:hover {{
+                background: {"#2a5080" if not is_light else "#1f5cb8"};
+            }}
+            QPushButton#cal_excel_btn:disabled {{
+                background: {"rgba(255,255,255,0.08)" if not is_light else "rgba(0,0,0,0.08)"};
+                color: {t["muted"]};
+            }}
+            QPushButton#cal_apply_btn {{
+                background: {"#1a4d2e" if not is_light else "#2e7d32"};
+                color: #ffffff; border: none; border-radius: 4px;
+                font-size: 11px; font-weight: 600; padding: 2px 6px;
+            }}
+            QPushButton#cal_apply_btn:hover {{
+                background: {"#256040" if not is_light else "#1b5e20"};
+            }}
+            QPushButton#cal_apply_btn:disabled {{
+                background: {"rgba(255,255,255,0.08)" if not is_light else "rgba(0,0,0,0.08)"};
+                color: {t["muted"]};
             }}
             QPushButton {{
                 background: {t["col_hdr"]}; color: {t["text"]};
