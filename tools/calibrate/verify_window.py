@@ -24,6 +24,7 @@ class _DataRow(QWidget):
 
     def __init__(self, idx: int, parent=None):
         super().__init__(parent)
+        self._is_light = False
         self._idx = idx
         self.setFixedHeight(self.HEIGHT)
 
@@ -91,7 +92,10 @@ class _DataRow(QWidget):
         self._pm_lbl.setText(f"{p_model:.3f}")
         self._res_lbl.setText(f"{residual:+.3f}")
         self._err_lbl.setText(f"{err_pct:+.2f}%")
-        # Colour residual red when |err| > 15 %
+        # p_model uses theme text colour (not affected by bad/good)
+        text = "#1e2a3a" if self._is_light else "#c8d0de"
+        self._pm_lbl.setStyleSheet(f"color: {text}; background: transparent;")
+        # residual / error: green when |err| ≤ 15 %, red otherwise
         bad = abs(err_pct) > 15
         col = "#e05c5c" if bad else "#7ec88a"
         self._res_lbl.setStyleSheet(f"color: {col}; background: transparent;")
@@ -103,6 +107,7 @@ class _DataRow(QWidget):
             lbl.setStyleSheet("")
 
     def apply_theme(self, is_light: bool):
+        self._is_light = is_light
         text   = "#1e2a3a" if is_light else "#c8d0de"
         muted  = "#6b7280" if is_light else "#7a8694"
         bg     = "rgba(0,0,0,0.04)" if is_light else "rgba(255,255,255,0.05)"
