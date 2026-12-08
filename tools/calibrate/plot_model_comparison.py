@@ -8,19 +8,20 @@ Layout: 1×2 figure
 
 Usage
 -----
-Stand-alone::
+Stand-alone (plots ``output/calibration_report.xlsx``)::
 
-    python tools/calibrate/plot_model_comparison.py
+    python tools/calibrate/plot_model_comparison.py [report.xlsx]
 
-Programmatic (called after Excel export in CalibrateWindow)::
+Programmatic (called after the Excel report is written)::
 
-    from tools.calibrate.plot_model_comparison import run_comparison
-    run_comparison(r_pts, p_pts, rat_params, output_path)
+    from tools.calibrate.plot_model_comparison import run_comparison_from_xlsx
+    run_comparison_from_xlsx("output/calibration_report.xlsx")
 
 The output PNG is written to ``output/model_comparison.png`` by default.
 """
 from __future__ import annotations
 import os
+import sys
 import numpy as np
 
 # ---------------------------------------------------------------------------
@@ -168,24 +169,82 @@ def run_comparison(
 
 
 # ---------------------------------------------------------------------------
-# Stand-alone entry-point (uses built-in demo data when no xlsx available)
+# Excel report reader
+# ---------------------------------------------------------------------------
+
+# Report layout produced by CalibrateWindow._export_excel:
+#   row 4  : a | b | c | d | R² | N points      (rational parameters)
+#   row 6  : column headers
+#   row 7+ : # | R (KΩ) | P (kPa) | P_model | Residual | Error
+_DATA_HEADER_ROW = 6
+_PARAM_ROW        = 4
+
+
+def load_report(xlsx_path: str) -> "tuple[list[float], list[float], tuple]":
+    """Read a calibration report and return (r_pts, p_pts, (a, b, c, d)).
+
+    The knots come from the data table; the rational coefficients are taken
+    from the parameter row and re-fitted only when that row is unusable.
+    """
+    import openpyxl
+
+    wb = openpyxl.load_workbook(xlsx_path, data_only=True)
+    ws = wb.active
+
+    def _num(v):
+        try:
+            return float(v)
+        except (TypeError, ValueError):
+            return None
+
+    # parameters
+    params = tuple(_num(ws.cell(row=_PARAM_ROW, column=c).value)
+                   for c in range(1, 5))
+    rat_params = params if all(p is not None for p in params) else None
+
+    # knots
+    r_pts, p_pts = [], []
+    for row in range(_DATA_HEADER_ROW + 1, ws.max_row + 1):
+        r_v = _num(ws.cell(row=row, column=2).value)
+        p_v = _num(ws.cell(row=row, column=3).value)
+        if r_v is None or p_v is None:
+            continue
+        r_pts.append(r_v)
+        p_pts.append(p_v)
+
+    if not r_pts:
+        raise ValueError(f"No calibration points found in {xlsx_path}")
+
+    if rat_params is None:
+        try:
+            from tools.calibrate.fitting import rational_fit
+        except ImportError:            # standalone: python tools/calibrate/xxx.py
+            sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+            from fitting import rational_fit
+        rat_params = rational_fit(np.asarray(r_pts, float),
+                                  np.asarray(p_pts, float))
+
+    return r_pts, p_pts, rat_params
+
+
+def run_comparison_from_xlsx(xlsx_path: str, output_path: str = "") -> str:
+    """Draw the comparison figure from an Excel calibration report."""
+    r_pts, p_pts, rat_params = load_report(xlsx_path)
+    print(f"[plot] {len(r_pts)} calibration points from {os.path.basename(xlsx_path)}")
+    return run_comparison(r_pts, p_pts, rat_params, output_path)
+
+
+def _default_report_path() -> str:
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))))
+    return os.path.join(repo_root, "output", "calibration_report.xlsx")
+
+
+# ---------------------------------------------------------------------------
+# Stand-alone entry-point — plots output/calibration_report.xlsx
 # ---------------------------------------------------------------------------
 
 if __name__ == "__main__":
-    # Demo knots — replace with your own measurements
-    _DEMO = [
-        (24.33, 100), (13.20, 500), (11.23, 1000),
-        (10.51, 1500), (10.07, 2000), (14.80, 300),
-    ]
-    _rs = [d[0] for d in _DEMO]
-    _ps = [d[1] for d in _DEMO]
+    report = sys.argv[1] if len(sys.argv) > 1 else _default_report_path()
+    run_comparison_from_xlsx(report)
 
-    # Fit rational model for the demo
-    from scipy.optimize import curve_fit as _cf
-
-    def _rat(R, a, b, c, d):
-        return (a + b * R) / (1.0 + c * R + d * R ** 2)
-
-    _popt, _ = _cf(_rat, np.array(_rs, float), np.array(_ps, float),
-                   p0=[1e6, -5e4, 0.1, 0.001], maxfev=20000)
-    run_comparison(_rs, _ps, tuple(_popt))

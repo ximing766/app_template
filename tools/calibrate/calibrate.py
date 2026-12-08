@@ -40,6 +40,13 @@ else:  # standalone run: python tools/calibrate/calibrate.py
 
 _DEFAULT_ROWS = 12
 
+# Repository output directory — the single calibration report and the model
+# comparison figure both live here and are overwritten on every export.
+_REPORT_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    "output",
+)
+
 # ── theme tokens ──────────────────────────────────────────────────────────────
 # All colour values used by pyqtgraph are (r, g, b) tuples.
 # CSS colour strings are only used for Qt widget stylesheets.
@@ -716,7 +723,6 @@ class CalibrateWindow(QWidget):
             return
         model, params, r2, locked = self._last_fit
 
-        import datetime
         try:
             import openpyxl
             from openpyxl.styles import (
@@ -731,8 +737,8 @@ class CalibrateWindow(QWidget):
             return
 
         from PySide6.QtWidgets import QFileDialog
-        ts = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
-        default_name = f"calibration_report_{ts}.xlsx"
+        # Fixed name — the report is always the latest calibration, no history.
+        default_name = os.path.join(_REPORT_DIR, "calibration_report.xlsx")
         path, _ = QFileDialog.getSaveFileName(
             self, "Save Calibration Report", default_name,
             "Excel Files (*.xlsx)")
@@ -909,34 +915,28 @@ class CalibrateWindow(QWidget):
             from PySide6.QtGui import QDesktopServices
             from PySide6.QtCore import QUrl
             QDesktopServices.openUrl(QUrl.fromLocalFile(path))
-            # Report written — now refresh the model comparison figure
-            self._trigger_model_plot()
+            # Report written — redraw the comparison figure from the file
+            self._trigger_model_plot(path)
         except Exception as exc:
             from PySide6.QtWidgets import QMessageBox
             QMessageBox.warning(self, "Export failed", str(exc))
 
     # ── auto model-comparison plot ─────────────────────────────────────────────
 
-    def _trigger_model_plot(self):
-        """Fire the model comparison plot in a background thread.
+    def _trigger_model_plot(self, xlsx_path: str):
+        """Redraw the model comparison figure from the saved Excel report.
 
-        Called once the Excel report has been written, so the PNG always
-        matches the calibration the user just exported. Apply does NOT
+        Called once the report has been written, so the PNG is derived from
+        exactly the data in ``calibration_report.xlsx``. Apply does NOT
         trigger this — it only writes the coefficients into the app.
         """
-        if self._last_fit is None:
-            return
-        model, params, _r2, locked = self._last_fit
-        if model != "rational":
-            return
-        r_pts = [pt[0] for pt in locked]
-        p_pts = [pt[1] for pt in locked]
-        rat_params = tuple(params)
 
         def _worker():
             try:
-                from tools.calibrate.plot_model_comparison import run_comparison
-                out = run_comparison(r_pts, p_pts, rat_params)
+                from tools.calibrate.plot_model_comparison import (
+                    run_comparison_from_xlsx,
+                )
+                out = run_comparison_from_xlsx(xlsx_path)
                 print("[calibrate] model comparison saved:", out)
             except Exception as exc:
                 import traceback
