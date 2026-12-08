@@ -282,7 +282,7 @@ class CalibrateWindow(QWidget):
         self.setMinimumSize(760, 440)
 
         self._light      = is_light
-        self._model      = "power"   # "power" | "rational"
+        self._model      = "rational"
         self._rows:  "list[_PointRow]" = []
         self._live_r     = [0.0] * 4
         self._drag_pos:  "QPoint | None" = None
@@ -291,7 +291,7 @@ class CalibrateWindow(QWidget):
         self._plot:         "pg.PlotWidget | None" = None
         self._curve_item:   "pg.PlotDataItem | None" = None
         self._scatter_item: "pg.ScatterPlotItem | None" = None
-        self._last_fit:     "tuple | None" = None   # (amp, expo, r2, locked_pts)
+        self._last_fit:     "tuple | None" = None   # ("rational", (a,b,c,d), r2, locked_pts)
 
         self._timer = QTimer(self)
         self._timer.setSingleShot(True)
@@ -550,12 +550,15 @@ class CalibrateWindow(QWidget):
     # ── model (set from PressurePage) ────────────────────────────────────────
 
     def set_model(self, model: str):
-        """Called by PressurePage when opening the window to sync the model."""
+        """Called by PressurePage when opening the window to sync the model.
+
+        Only the rational model is supported now; kept for call-site
+        compatibility (PressurePage always passes "rational").
+        """
         if model == self._model:
             return
         self._model = model
-        need = 4 if model == "rational" else 2
-        self._pts_lbl.setText(f"Calibration Points  (need ≥{need} locked)")
+        self._pts_lbl.setText("Calibration Points  (need ≥4 locked)")
         self._last_fit = None
         self._apply_btn.setEnabled(False)
         self._excel_btn.setEnabled(False)
@@ -632,104 +635,62 @@ class CalibrateWindow(QWidget):
 
         xs = np.array(r_pts, dtype=float)
         ys = np.array(p_pts, dtype=float)
-        p_lo = max(1e-4, float(np.min(ys)))
         p_hi = float(np.max(ys))
 
-        if self._model == "rational":
-            # ── rational fit ─────────────────────────────────────────────
-            min_pts = 4
-            result = fit_module.rational_fit(xs, ys) if len(locked) >= min_pts else None
-            if result is not None:
-                a, b, c, d = result
-                # draw curve: sample R over the locked range, evaluate P
-                r_lo = max(1e-4, float(np.min(xs)) * 0.8)
-                r_hi = float(np.max(xs)) * 1.2
-                r_eval = np.linspace(r_lo, r_hi, 500)
-                p_eval = fit_module.rational_eval(r_eval, a, b, c, d)
-                ok = np.isfinite(p_eval) & (p_eval > 0)
-                self._curve_item.setData(
-                    p_eval[ok].tolist() if ok.any() else [],
-                    r_eval[ok].tolist() if ok.any() else [],
-                )
-                used = (xs > 0) & (ys > 0)
-                p_pred = fit_module.rational_eval(xs[used], a, b, c, d)
-                r2 = fit_module.r_squared(ys[used], p_pred)
-                self._eq_lbl.setText(
-                    f"P=(a+b·R)/(1+c·R+d·R²)   "
-                    f"a={a:.4g} b={b:.4g} c={c:.4g} d={d:.4g}   "
-                    f"R²={r2:.6f}   ({len(locked)} locked)"
-                )
-                self._plot.setXRange(0, p_hi * 1.25, padding=0)
-                self._plot.setYRange(0, max(r_pts) * 1.25, padding=0)
-                self._last_fit = ("rational", (a, b, c, d), r2, locked)
-                self._excel_btn.setEnabled(True)
-                self._apply_btn.setEnabled(True)
-            else:
-                self._curve_item.setData([], [])
-                self._eq_lbl.setText(f"Need ≥ {min_pts} locked points  ({len(locked)} so far)")
-                self._last_fit = None
-                self._excel_btn.setEnabled(False)
-                self._apply_btn.setEnabled(False)
+        # ── rational fit ──────────────────────────────────────────────────
+        min_pts = 4
+        result = fit_module.rational_fit(xs, ys) if len(locked) >= min_pts else None
+        if result is not None:
+            a, b, c, d = result
+            r_lo = max(1e-4, float(np.min(xs)) * 0.8)
+            r_hi = float(np.max(xs)) * 1.2
+            r_eval = np.linspace(r_lo, r_hi, 500)
+            p_eval = fit_module.rational_eval(r_eval, a, b, c, d)
+            ok = np.isfinite(p_eval) & (p_eval > 0)
+            self._curve_item.setData(
+                p_eval[ok].tolist() if ok.any() else [],
+                r_eval[ok].tolist() if ok.any() else [],
+            )
+            used = (xs > 0) & (ys > 0)
+            p_pred = fit_module.rational_eval(xs[used], a, b, c, d)
+            r2 = fit_module.r_squared(ys[used], p_pred)
+            self._eq_lbl.setText(
+                f"P=(a+b·R)/(1+c·R+d·R²)   "
+                f"a={a:.4g} b={b:.4g} c={c:.4g} d={d:.4g}   "
+                f"R²={r2:.6f}   ({len(locked)} locked)"
+            )
+            self._plot.setXRange(0, p_hi * 1.25, padding=0)
+            self._plot.setYRange(0, max(r_pts) * 1.25, padding=0)
+            self._last_fit = ("rational", (a, b, c, d), r2, locked)
+            self._excel_btn.setEnabled(True)
+            self._apply_btn.setEnabled(True)
         else:
-            # ── power-law fit ─────────────────────────────────────────────
-            result = fit_module.power_law_fit(xs, ys) if len(locked) >= 2 else None
-            if result is not None:
-                amp, expo = result
-                p_eval = np.linspace(p_lo, p_hi, 500)
-                with np.errstate(invalid="ignore", divide="ignore"):
-                    r_eval = (p_eval / amp) ** (1.0 / expo)
-                ok = np.isfinite(r_eval) & np.isfinite(p_eval) & (r_eval > 0)
-                self._curve_item.setData(
-                    p_eval[ok].tolist() if ok.any() else [],
-                    r_eval[ok].tolist() if ok.any() else [],
-                )
-                used = (xs > 0) & (ys > 0)
-                r2 = fit_module.r_squared(ys[used], amp * xs[used] ** expo)
-                self._eq_lbl.setText(
-                    f"P = {amp:.7g} · R^({expo:.7g})    "
-                    f"R² = {r2:.6f}    ({len(locked)} locked)"
-                )
-                self._plot.setXRange(0, p_hi * 1.25, padding=0)
-                self._plot.setYRange(0, max(r_pts) * 1.25, padding=0)
-                self._last_fit = ("power", (amp, expo), r2, locked)
-                self._excel_btn.setEnabled(True)
-                self._apply_btn.setEnabled(True)
-            else:
-                self._curve_item.setData([], [])
-                self._eq_lbl.setText(f"Need ≥ 2 locked points  ({len(locked)} so far)")
-                self._last_fit = None
-                self._excel_btn.setEnabled(False)
-                self._apply_btn.setEnabled(False)
+            self._curve_item.setData([], [])
+            self._eq_lbl.setText(f"Need ≥ {min_pts} locked points  ({len(locked)} so far)")
+            self._last_fit = None
+            self._excel_btn.setEnabled(False)
+            self._apply_btn.setEnabled(False)
 
     # ── apply calibration ─────────────────────────────────────────────────────
 
     def _apply_cal(self):
-        """Write fitted params to config.json and notify PressurePage."""
+        """Write rational params to config.json and notify PressurePage."""
         if self._last_fit is None:
             return
         model, params, r2, _locked = self._last_fit
+        if model != "rational":
+            return
 
         # Persist to config
         try:
             from config.config_manager import ConfigManager
-            cm = ConfigManager()
-            if model == "rational":
-                a, b, c, d = params
-                cm.set_section("pressure", {
-                    "cal_model": "rational",
-                    "rat_a": a, "rat_b": b, "rat_c": c, "rat_d": d,
-                    "rat_r2": r2,
-                })
-                emit_params = {"a": a, "b": b, "c": c, "d": d}
-            else:
-                amp, expo = params
-                cm.set_section("pressure", {
-                    "cal_model": "power",
-                    "cal_amp":  amp,
-                    "cal_expo": expo,
-                    "cal_r2":   r2,
-                })
-                emit_params = {"amp": amp, "expo": expo}
+            a, b, c, d = params
+            ConfigManager().set_section("pressure", {
+                "cal_model": "rational",
+                "rat_a": a, "rat_b": b, "rat_c": c, "rat_d": d,
+                "rat_r2": r2,
+            })
+            emit_params = {"a": a, "b": b, "c": c, "d": d}
         except Exception as exc:
             import traceback
             traceback.print_exc()
@@ -948,9 +909,47 @@ class CalibrateWindow(QWidget):
             from PySide6.QtGui import QDesktopServices
             from PySide6.QtCore import QUrl
             QDesktopServices.openUrl(QUrl.fromLocalFile(path))
+            # Report written — now refresh the model comparison figure
+            self._trigger_model_plot()
         except Exception as exc:
             from PySide6.QtWidgets import QMessageBox
             QMessageBox.warning(self, "Export failed", str(exc))
+
+    # ── auto model-comparison plot ─────────────────────────────────────────────
+
+    def _trigger_model_plot(self):
+        """Fire the model comparison plot in a background thread.
+
+        Called once the Excel report has been written, so the PNG always
+        matches the calibration the user just exported. Apply does NOT
+        trigger this — it only writes the coefficients into the app.
+        """
+        if self._last_fit is None:
+            return
+        model, params, _r2, locked = self._last_fit
+        if model != "rational":
+            return
+        r_pts = [pt[0] for pt in locked]
+        p_pts = [pt[1] for pt in locked]
+        rat_params = tuple(params)
+
+        def _worker():
+            try:
+                from tools.calibrate.plot_model_comparison import run_comparison
+                out = run_comparison(r_pts, p_pts, rat_params)
+                print("[calibrate] model comparison saved:", out)
+            except Exception as exc:
+                import traceback
+                traceback.print_exc()
+                print("[calibrate] model comparison failed:", exc)
+
+        from PySide6.QtCore import QRunnable, QThreadPool
+
+        class _PlotRunner(QRunnable):
+            def run(self):
+                _worker()
+
+        QThreadPool.globalInstance().start(_PlotRunner())
 
     # ── theme ─────────────────────────────────────────────────────────────────
 

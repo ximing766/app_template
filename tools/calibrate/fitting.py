@@ -1,32 +1,15 @@
 """
 Curve fitting helpers for pressure calibration.
 
-Models
-------
-Power-law  : P = A · R^B            (log-log linear regression)
-Rational   : P = (a + b·R) / (1 + c·R + d·R²)   (scipy curve_fit)
+Model
+-----
+Rational : P = (a + b·R) / (1 + c·R + d·R²)   (scipy curve_fit)
+
+Power-law and other comparison models live in
+``tools/calibrate/plot_model_comparison.py`` and are not part of the
+production calibration path.
 """
 import numpy as np
-
-
-def power_law_fit(xs, ys):
-    """Return (A, B) for y = A·x^B, or None when fewer than two valid samples."""
-    xs = np.asarray(xs, float)
-    ys = np.asarray(ys, float)
-    mask = (xs > 0) & (ys > 0) & np.isfinite(xs) & np.isfinite(ys)
-    if mask.sum() < 2:
-        return None
-    B, ln_a = np.polyfit(np.log(xs[mask]), np.log(ys[mask]), 1)
-    return float(np.exp(ln_a)), float(B)
-
-
-def power_law_eval(x_eval, amp, expo):
-    """Evaluate A·x^B, leaving non-positive x as NaN so it is never plotted."""
-    x_eval = np.asarray(x_eval, float)
-    with np.errstate(divide='ignore', invalid='ignore'):
-        y = amp * x_eval**expo
-    y[x_eval <= 0] = np.nan
-    return y
 
 
 def r_squared(ys, y_pred):

@@ -42,7 +42,7 @@ from tools.calibrate.calibrate import CalibrateWindow
 from tools.calibrate.verify_window import CalVerifyWindow
 from serial_comm.port_scanner import PortScanner
 from serial_comm.serial_config import COMMON_BAUDRATES
-from tools.pressure_curve import res_to_pressure
+from tools.calibrate import res_to_pressure
 
 # ── constants ────────────────────────────────────────────────────────────────
 
@@ -993,13 +993,9 @@ class PressurePage(BasePage):
         saved_rdiv = self._load_rdiv_from_config()
         self._r_div = float(saved_rdiv if saved_rdiv is not None else DEFAULT_R_DIV_KOHM)
 
-        # Calibration model and coefficients, loaded from config at startup.
-        # None means "not calibrated yet" → fall back to pressure_curve default.
-        cal = self._load_cal_from_config()
-        self._cal_model: str              = cal[0] if cal else "rational"
-        self._cal_amp:   "float | None"   = cal[1] if cal else None
-        self._cal_expo:  "float | None"   = cal[2] if cal else None
-        self._rat_params: "tuple | None"  = cal[3] if cal else None  # (a,b,c,d)
+        # Rational model coefficients (a, b, c, d), loaded from config at startup.
+        # None means not yet calibrated — _res_to_pressure returns None in that case.
+        self._rat_params: "tuple | None" = self._load_cal_from_config()
 
         super().__init__("pressure", parent)
 
@@ -1032,48 +1028,29 @@ class PressurePage(BasePage):
 
     @staticmethod
     def _load_cal_from_config() -> "tuple | None":
-        """Return (model, amp, expo, rat_params) from config, or None if uncalibrated.
-
-        rat_params is (a, b, c, d) for the rational model, or None for power-law.
-        """
+        """Return (a, b, c, d) rational params from config, or None if uncalibrated."""
         try:
             from config.config_manager import ConfigManager
             sec = ConfigManager().get_section("pressure")
-            model = sec.get("cal_model", "power")
-            if model == "rational":
-                a = sec.get("rat_a")
-                b = sec.get("rat_b")
-                c = sec.get("rat_c")
-                d = sec.get("rat_d")
-                if None not in (a, b, c, d) and any(v != 0 for v in (a, b, c, d)):
-                    return "rational", None, None, (float(a), float(b), float(c), float(d))
-            else:
-                amp  = sec.get("cal_amp")
-                expo = sec.get("cal_expo")
-                if amp is not None and expo is not None:
-                    return "power", float(amp), float(expo), None
+            a = sec.get("rat_a")
+            b = sec.get("rat_b")
+            c = sec.get("rat_c")
+            d = sec.get("rat_d")
+            if None not in (a, b, c, d) and any(v != 0 for v in (a, b, c, d)):
+                return (float(a), float(b), float(c), float(d))
         except Exception:
             pass
         return None
 
-    def _save_cal_to_config(self, amp: float, expo: float):
-        """Persist calibration coefficients into config.json."""
+    def _save_cal_to_config(self, a: float, b: float, c: float, d: float, r2: float):
+        """Persist rational calibration coefficients into config.json."""
         try:
             from config.config_manager import ConfigManager
-            ConfigManager().set_section("pressure", {"cal_amp": amp, "cal_expo": expo})
-        except Exception:
-            pass
-
-    def _on_model_changed(self):
-        """User toggled the Power/Rational selector on PressurePage."""
-        for btn in self._model_group.buttons():
-            if btn.isChecked():
-                self._cal_model = btn.property("modelKey")
-                break
-        # Persist the selection so it survives restart
-        try:
-            from config.config_manager import ConfigManager
-            ConfigManager().set_section("pressure", {"cal_model": self._cal_model})
+            ConfigManager().set_section("pressure", {
+                "cal_model": "rational",
+                "rat_a": a, "rat_b": b, "rat_c": c, "rat_d": d,
+                "rat_r2": r2,
+            })
         except Exception:
             pass
 
@@ -1081,43 +1058,27 @@ class PressurePage(BasePage):
         """Called by CalibrateWindow when the user clicks Apply.
 
         Updates the runtime pressure formula and persists to config.json.
+        Only the rational model is supported.
         """
-        self._cal_model = model
-        if model == "rational":
-            self._rat_params = (params["a"], params["b"], params["c"], params["d"])
-            self._cal_amp    = None
-            self._cal_expo   = None
-        else:
-            self._cal_amp    = params["amp"]
-            self._cal_expo   = params["expo"]
-            self._rat_params = None
-        # sync the selector radio button if it exists
-        if hasattr(self, "_model_btns"):
-            btn = self._model_btns.get(model)
-            if btn and not btn.isChecked():
-                btn.setChecked(True)
+        if model != "rational":
+            return
+        self._rat_params = (params["a"], params["b"], params["c"], params["d"])
 
     def _res_to_pressure(self, r: "float | None") -> "float | None":
-        """Convert resistance (KΩ) to pressure (kPa).
+        """Convert resistance (KΩ) to pressure (kPa) via the rational model.
 
-        Uses the calibrated model when available, otherwise falls back to the
-        built-in pressure_curve formula.
+        Returns None when uncalibrated — the UI shows "—" for those channels.
         """
         if r is None or r <= 0:
             return None
-        if self._cal_model == "rational" and self._rat_params is not None:
-            try:
-                a, b, c, d = self._rat_params
-                val = (a + b * r) / (1.0 + c * r + d * r ** 2)
-                return float(val) if val > 0 else None
-            except Exception:
-                return None
-        if self._cal_amp is not None and self._cal_expo is not None:
-            try:
-                return float(self._cal_amp * (r ** self._cal_expo))
-            except Exception:
-                return None
-        return res_to_pressure(r)
+        if self._rat_params is None:
+            return None
+        try:
+            a, b, c, d = self._rat_params
+            val = (a + b * r) / (1.0 + c * r + d * r ** 2)
+            return float(val) if val > 0 else None
+        except Exception:
+            return None
 
     # ── UI build ─────────────────────────────────────────────────────────────
 
@@ -1177,30 +1138,6 @@ class PressurePage(BasePage):
         _rdiv_lbl.setStyleSheet(f"color: {colors['muted']}; background: transparent; font-size: 12px;")
         layout.addWidget(_rdiv_lbl)
 
-        # ── model selector (Power / Rational) ─────────────────────────────
-        self._model_group = QButtonGroup(self)
-        self._model_group.setExclusive(True)
-        self._model_btns: "dict[str, QRadioButton]" = {}
-        model_box    = QWidget()
-        model_box.setObjectName("ph_model_box")
-        model_layout = QHBoxLayout(model_box)
-        model_layout.setContentsMargins(0, 0, 0, 0)
-        model_layout.setSpacing(0)
-        for key, label in (("power", "Power"), ("rational", "Rational")):
-            btn = QRadioButton(label)
-            btn.setObjectName("ph_model_radio")
-            btn.setCursor(Qt.PointingHandCursor)
-            btn.setMinimumHeight(32)
-            btn.setProperty("modelKey", key)
-            if key == self._cal_model:
-                btn.setChecked(True)
-            self._model_group.addButton(btn)
-            model_layout.addWidget(btn)
-            self._model_btns[key] = btn
-        self._model_group.buttonClicked.connect(self._on_model_changed)
-        layout.addWidget(model_box)
-        # ──────────────────────────────────────────────────────────────────
-
         self._kpa_btn = QPushButton("KPa")
         self._kpa_btn.setObjectName("ph_kpa_btn")
         self._kpa_btn.setMinimumHeight(32)
@@ -1213,7 +1150,7 @@ class PressurePage(BasePage):
         self._fit_btn.setObjectName("ph_fit_btn")
         self._fit_btn.setMinimumHeight(32)
         self._fit_btn.setCursor(Qt.PointingHandCursor)
-        self._fit_btn.setToolTip("Open power-law calibration window")
+        self._fit_btn.setToolTip("Open rational-model calibration window")
         self._fit_btn.clicked.connect(self._show_cal_window)
         layout.addWidget(self._fit_btn)
 
@@ -1301,7 +1238,7 @@ class PressurePage(BasePage):
             self._cal_window = CalibrateWindow(is_light=is_light)
             self._cal_window.apply_coeffs.connect(self.apply_cal_coeffs)
         # Sync model from PressurePage each time the window opens
-        self._cal_window.set_model(self._cal_model)
+        self._cal_window.set_model("rational")
         self._cal_window.apply_theme(is_light)
         self._cal_window.show()
         self._cal_window.raise_()
@@ -1317,19 +1254,15 @@ class PressurePage(BasePage):
             sec = ConfigManager().get_section("pressure")
         except Exception:
             sec = {}
-        if self._cal_model == "rational" and self._rat_params is not None:
+        if self._rat_params is not None:
             cal_r2 = sec.get("rat_r2")
             self._vfy_window.set_cal_params(
                 None, None, cal_r2=cal_r2,
                 model="rational", rat_params=self._rat_params,
             )
         else:
-            amp   = self._cal_amp
-            expo  = self._cal_expo
-            cal_r2 = sec.get("cal_r2")
             self._vfy_window.set_cal_params(
-                amp, expo, cal_r2=cal_r2,
-                model="power",
+                None, None, cal_r2=None, model="rational",
             )
         self._vfy_window.apply_theme(is_light)
         self._vfy_window.show()
