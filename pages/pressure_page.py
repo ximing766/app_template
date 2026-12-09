@@ -39,7 +39,6 @@ from PySide6.QtWidgets import (
 from pages.base_page import BasePage
 from pages.pressure_calc_window import PressureCalcDialog
 from tools.calibrate.calibrate import CalibrateWindow
-from tools.calibrate.verify_window import CalVerifyWindow
 from serial_comm.port_scanner import PortScanner
 from serial_comm.serial_config import COMMON_BAUDRATES
 from tools.calibrate import res_to_pressure
@@ -987,7 +986,6 @@ class PressurePage(BasePage):
         self._config_collapsed = False
         self._calc_dialog: "PressureCalcDialog | None" = None
         self._cal_window:  "CalibrateWindow | None"  = None
-        self._vfy_window:  "CalVerifyWindow | None"  = None
 
         # Load R_div from config; fall back to the compile-time default
         saved_rdiv = self._load_rdiv_from_config()
@@ -1154,14 +1152,6 @@ class PressurePage(BasePage):
         self._fit_btn.clicked.connect(self._show_cal_window)
         layout.addWidget(self._fit_btn)
 
-        self._vfy_btn = QPushButton("Verify")
-        self._vfy_btn.setObjectName("ph_vfy_btn")
-        self._vfy_btn.setMinimumHeight(32)
-        self._vfy_btn.setCursor(Qt.PointingHandCursor)
-        self._vfy_btn.setToolTip("Validate fitted curve on new test data")
-        self._vfy_btn.clicked.connect(self._show_vfy_window)
-        layout.addWidget(self._vfy_btn)
-
         self._help_btn = QPushButton("Help")
         self._help_btn.setObjectName("ph_help_btn")
         self._help_btn.setMinimumHeight(32)
@@ -1243,31 +1233,6 @@ class PressurePage(BasePage):
         self._cal_window.show()
         self._cal_window.raise_()
         self._cal_window.activateWindow()
-
-    @Slot()
-    def _show_vfy_window(self):
-        is_light = self._get_current_theme().lower() == "light"
-        if self._vfy_window is None:
-            self._vfy_window = CalVerifyWindow(is_light=is_light)
-        try:
-            from config.config_manager import ConfigManager
-            sec = ConfigManager().get_section("pressure")
-        except Exception:
-            sec = {}
-        if self._rat_params is not None:
-            cal_r2 = sec.get("rat_r2")
-            self._vfy_window.set_cal_params(
-                None, None, cal_r2=cal_r2,
-                model="rational", rat_params=self._rat_params,
-            )
-        else:
-            self._vfy_window.set_cal_params(
-                None, None, cal_r2=None, model="rational",
-            )
-        self._vfy_window.apply_theme(is_light)
-        self._vfy_window.show()
-        self._vfy_window.raise_()
-        self._vfy_window.activateWindow()
 
     def on_deactivate(self):
         if self._calc_dialog is not None:

@@ -567,6 +567,7 @@ class CalibrateWindow(QWidget):
         self._model = model
         self._pts_lbl.setText("Calibration Points  (need ≥4 locked)")
         self._last_fit = None
+        self._apply_btn.setText("Apply")
         self._apply_btn.setEnabled(False)
         self._excel_btn.setEnabled(False)
         self._refresh()
@@ -576,14 +577,14 @@ class CalibrateWindow(QWidget):
     def _add_row(self, refresh: bool = True):
         idx = len(self._rows)
         row = _PointRow(idx, self._light, self._rows_widget)
-        row.confirmed.connect(self._refresh)
+        row.confirmed.connect(self._on_points_changed)
         row.removed.connect(self._remove_row)
         self._rows_lay.insertWidget(self._rows_lay.count() - 1, row)
         self._rows.append(row)
         ch = self._current_ch()
         row.feed(self._live_r[ch])
         if refresh:
-            self._refresh()
+            self._on_points_changed()
 
     @Slot(int)
     def _remove_row(self, _idx: int):
@@ -597,7 +598,7 @@ class CalibrateWindow(QWidget):
         self._rows.pop(pos)
         for i, r in enumerate(self._rows):
             r._idx = i
-        self._refresh()
+        self._on_points_changed()
 
     def _clear_all(self):
         for row in list(self._rows):
@@ -611,11 +612,18 @@ class CalibrateWindow(QWidget):
         self._last_fit = None
         self._eq_lbl.setText("")
         self._excel_btn.setEnabled(False)
+        self._apply_btn.setText("Apply")
         self._apply_btn.setEnabled(False)
 
-    # ── fit & draw ────────────────────────────────────────────────────────────
+    # ── scatter refresh (no fitting here — fit runs on Apply) ─────────────────
 
     def _refresh(self, *_):
+        """Redraw the locked-point scatter and update the status hint.
+
+        This runs on a debounced timer during live feeds, so it must stay
+        cheap: it only redraws the scatter, never runs a curve fit. The fit
+        happens once, on Apply.
+        """
         if not self._plot_ready:
             return
 
@@ -624,9 +632,9 @@ class CalibrateWindow(QWidget):
         locked = [r.locked_pt() for r in self._rows if r.locked_pt()]
 
         if not locked:
-            self._curve_item.setData([], [])
             self._scatter_item.setData([])
-            self._eq_lbl.setText("Confirm calibration points to fit the curve.")
+            self._eq_lbl.setText("Confirm calibration points, then click Apply to fit.")
+            self._apply_btn.setEnabled(False)
             return
 
         p_pts = [pt[1] for pt in locked]
@@ -640,64 +648,88 @@ class CalibrateWindow(QWidget):
         ]
         self._scatter_item.setData(spots)
 
-        xs = np.array(r_pts, dtype=float)
-        ys = np.array(p_pts, dtype=float)
-        p_hi = float(np.max(ys))
-
-        # ── rational fit ──────────────────────────────────────────────────
         min_pts = 4
-        result = fit_module.rational_fit(xs, ys) if len(locked) >= min_pts else None
-        if result is not None:
-            a, b, c, d = result
-            r_lo = max(1e-4, float(np.min(xs)) * 0.8)
-            r_hi = float(np.max(xs)) * 1.2
-            r_eval = np.linspace(r_lo, r_hi, 500)
-            p_eval = fit_module.rational_eval(r_eval, a, b, c, d)
-            ok = np.isfinite(p_eval) & (p_eval > 0)
-            self._curve_item.setData(
-                p_eval[ok].tolist() if ok.any() else [],
-                r_eval[ok].tolist() if ok.any() else [],
-            )
-            used = (xs > 0) & (ys > 0)
-            p_pred = fit_module.rational_eval(xs[used], a, b, c, d)
-            r2 = fit_module.r_squared(ys[used], p_pred)
+        if len(locked) >= min_pts:
             self._eq_lbl.setText(
-                f"P=(a+b·R)/(1+c·R+d·R²)   "
-                f"a={a:.4g} b={b:.4g} c={c:.4g} d={d:.4g}   "
-                f"R²={r2:.6f}   ({len(locked)} locked)"
-            )
-            self._plot.setXRange(0, p_hi * 1.25, padding=0)
-            self._plot.setYRange(0, max(r_pts) * 1.25, padding=0)
-            self._last_fit = ("rational", (a, b, c, d), r2, locked)
-            self._excel_btn.setEnabled(True)
+                f"{len(locked)} points locked — click Apply to fit the curve.")
             self._apply_btn.setEnabled(True)
         else:
-            self._curve_item.setData([], [])
-            self._eq_lbl.setText(f"Need ≥ {min_pts} locked points  ({len(locked)} so far)")
-            self._last_fit = None
-            self._excel_btn.setEnabled(False)
+            self._eq_lbl.setText(
+                f"Need ≥ {min_pts} locked points  ({len(locked)} so far)")
             self._apply_btn.setEnabled(False)
+
+    def _on_points_changed(self, *_):
+        """The calibration point set changed → previous fit is stale.
+
+        Drops the fitted curve and disables Excel until the user applies again.
+        """
+        self._last_fit = None
+        if self._plot_ready:
+            self._curve_item.setData([], [])
+        self._excel_btn.setEnabled(False)
+        self._apply_btn.setText("Apply")
+        self._refresh()
 
     # ── apply calibration ─────────────────────────────────────────────────────
 
     def _apply_cal(self):
-        """Write rational params to config.json and notify PressurePage."""
-        if self._last_fit is None:
+        """Fit the rational model, draw the curve, persist and notify.
+
+        This is the single point where the (LHS multistart) fit runs — not on
+        every live refresh, so adding calibration points stays lightweight.
+        """
+        locked = [r.locked_pt() for r in self._rows if r.locked_pt()]
+        if len(locked) < 4:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.warning(
+                self, "Not enough points",
+                "Lock at least 4 calibration points before applying.")
             return
-        model, params, r2, _locked = self._last_fit
-        if model != "rational":
+
+        r_pts = [pt[0] for pt in locked]
+        p_pts = [pt[1] for pt in locked]
+        xs = np.array(r_pts, dtype=float)
+        ys = np.array(p_pts, dtype=float)
+
+        result = fit_module.rational_fit_multistart(xs, ys, n_trials=20, seed=0)
+        if result is None:
+            from PySide6.QtWidgets import QMessageBox
+            QMessageBox.warning(
+                self, "Fit failed",
+                "Could not fit a valid rational curve to these points.")
             return
+        a, b, c, d = result
+
+        # Draw the fitted curve — X=P (kPa), Y=R (KΩ)
+        r_lo = max(1e-4, float(np.min(xs)) * 0.8)
+        r_hi = float(np.max(xs)) * 1.2
+        r_eval = np.linspace(r_lo, r_hi, 500)
+        p_eval = fit_module.rational_eval(r_eval, a, b, c, d)
+        ok = np.isfinite(p_eval) & (p_eval > 0)
+        self._curve_item.setData(
+            p_eval[ok].tolist() if ok.any() else [],
+            r_eval[ok].tolist() if ok.any() else [],
+        )
+
+        p_pred = fit_module.rational_eval(xs, a, b, c, d)
+        r2 = fit_module.r_squared(ys, p_pred)
+        self._eq_lbl.setText(
+            f"P=(a+b·R)/(1+c·R+d·R²)   "
+            f"a={a:.4g} b={b:.4g} c={c:.4g} d={d:.4g}   "
+            f"R²={r2:.6f}   ({len(locked)} locked)"
+        )
+        self._plot.setXRange(0, float(np.max(ys)) * 1.25, padding=0)
+        self._plot.setYRange(0, float(np.max(xs)) * 1.25, padding=0)
+        self._last_fit = ("rational", (a, b, c, d), r2, locked)
 
         # Persist to config
         try:
             from config.config_manager import ConfigManager
-            a, b, c, d = params
             ConfigManager().set_section("pressure", {
                 "cal_model": "rational",
                 "rat_a": a, "rat_b": b, "rat_c": c, "rat_d": d,
                 "rat_r2": r2,
             })
-            emit_params = {"a": a, "b": b, "c": c, "d": d}
         except Exception as exc:
             import traceback
             traceback.print_exc()
@@ -706,8 +738,9 @@ class CalibrateWindow(QWidget):
                                 f"Could not save to config: {exc}")
             return
 
-        self.apply_coeffs.emit(model, emit_params)
+        self.apply_coeffs.emit("rational", {"a": a, "b": b, "c": c, "d": d})
 
+        self._excel_btn.setEnabled(True)
         self._apply_btn.setText("✓ Applied")
         self._apply_btn.setEnabled(False)
         QTimer.singleShot(2000, lambda: (
@@ -933,15 +966,15 @@ class CalibrateWindow(QWidget):
 
         def _worker():
             try:
-                from tools.calibrate.plot_model_comparison import (
-                    run_comparison_from_xlsx,
-                )
-                out = run_comparison_from_xlsx(xlsx_path)
-                print("[calibrate] model comparison saved:", out)
+                from tools.calibrate.plot_model_comparison import run_comparison_from_xlsx
+                from tools.calibrate.verify import run_loo_from_xlsx
+                run_comparison_from_xlsx(xlsx_path)
+                run_loo_from_xlsx(xlsx_path)
+                print("[calibrate] all figures saved")
             except Exception as exc:
                 import traceback
                 traceback.print_exc()
-                print("[calibrate] model comparison failed:", exc)
+                print("[calibrate] figure generation failed:", exc)
 
         from PySide6.QtCore import QRunnable, QThreadPool
 
