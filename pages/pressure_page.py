@@ -57,12 +57,9 @@ ADC_MAX = 4095
 ADC_FULL          = ADC_MAX
 
 # Resistance is shown as-is (high at rest, falls under pressure).
-# When the raw resistance is above RES_OL_THRESHOLD the sensor is idle; show "0.L".
-# Measured idle ADC with R_div=4.7 KΩ:
-#   CH1/CH2 ≈ 4092–4093  → R ≈ 6000–10000 KΩ  (open-circuit / no sensor)
-#   CH3/CH4 ≈ 3932–3945  → R ≈ 114–123 KΩ      (resting, no load)
-# Threshold set to 130 KΩ so all idle readings trigger "0.L".
-RES_OL_THRESHOLD  = 130     # KΩ — raw values ≥ this are shown as "0.L"
+# Resistance is shown as-is for all readings; no "0.L" threshold applied.
+# Press column shows "—" (via _res_to_pressure returning None) when the
+# sensor is out of the calibrated range or uncalibrated.
 
 # Default voltage-divider resistance used in R = R_div * ADC / (4095 - ADC).
 # Changed to 4.7 KΩ for mPa-range FSR (was 510 KΩ for kPa-range FSR).
@@ -613,12 +610,9 @@ class PressureDataTable(QWidget):
             for ci in range(4):
                 if ri == 0:      # Adc — mirrored + bias removed: 0 at rest
                     text = str(display_adc(self._adc[ci]))
-                elif ri == 1:    # Res — raw value, high→low; "0.L" when idle
+                elif ri == 1:    # Res — raw value, high→low; shown as-is
                     rv = self._res[ci]
-                    if rv == 0:
-                        text = "\u2014"
-                    else:
-                        text = "0.L" if rv >= RES_OL_THRESHOLD else f"{rv:.2f}"
+                    text = "\u2014" if rv == 0 else f"{rv:.2f}"
                 else:            # Press (kPa)
                     text = self._press[ci]
                 p.drawText(QRectF(label_w + ci * col_w, ry, col_w, rh),

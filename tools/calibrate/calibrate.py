@@ -713,14 +713,18 @@ class CalibrateWindow(QWidget):
 
         p_pred = fit_module.rational_eval(xs, a, b, c, d)
         r2 = fit_module.r_squared(ys, p_pred)
+        rmse = float(np.sqrt(np.mean((ys - p_pred) ** 2)))
+        with np.errstate(divide="ignore", invalid="ignore"):
+            err_pct = np.where(ys != 0, np.abs((ys - p_pred) / ys) * 100, 0.0)
+        max_err_pct = float(np.max(err_pct))
         self._eq_lbl.setText(
             f"P=(a+b·R)/(1+c·R+d·R²)   "
             f"a={a:.4g} b={b:.4g} c={c:.4g} d={d:.4g}   "
-            f"R²={r2:.6f}   ({len(locked)} locked)"
+            f"R²={r2:.6f}  RMSE={rmse:.2f} kPa  max|err|={max_err_pct:.2f}%   ({len(locked)} locked)"
         )
         self._plot.setXRange(0, float(np.max(ys)) * 1.25, padding=0)
         self._plot.setYRange(0, float(np.max(xs)) * 1.25, padding=0)
-        self._last_fit = ("rational", (a, b, c, d), r2, locked)
+        self._last_fit = ("rational", (a, b, c, d), r2, rmse, max_err_pct, locked)
 
         # Persist to config
         try:
@@ -754,7 +758,7 @@ class CalibrateWindow(QWidget):
         """Export calibration report to an Excel file via openpyxl."""
         if self._last_fit is None:
             return
-        model, params, r2, locked = self._last_fit
+        model, params, r2, rmse, max_err_pct, locked = self._last_fit
 
         try:
             import openpyxl
@@ -830,7 +834,7 @@ class CalibrateWindow(QWidget):
         hdr_cell(ws, 1, 1, "Model")
         ws.merge_cells("C1:D1")
         hdr_cell(ws, 1, 3, "Formula")
-        ws.merge_cells("E1:F1")
+        ws.merge_cells("E1:G1")
         hdr_cell(ws, 1, 5, "Fit Quality")
         ws.row_dimensions[1].height = 20
 
@@ -851,26 +855,40 @@ class CalibrateWindow(QWidget):
                                   color=C_ACCENT if cell is cm_a2 else "833C00")
             cell.alignment = Alignment(horizontal="center", vertical="center")
             cell.border    = border_thin
-        ws.merge_cells("E2:F2")
-        cm_e2 = ws["E2"]
-        cm_e2.value         = r2
+        # E2: R²,  F2: RMSE,  G2: max|err|%
+        cm_e2 = ws.cell(row=2, column=5, value=r2)
         cm_e2.number_format = "0.000000"
         cm_e2.font          = Font(bold=True, size=10,
                                    color="375623" if r2 >= 0.99 else "9C0006")
         cm_e2.alignment     = Alignment(horizontal="center", vertical="center")
         cm_e2.border        = border_thin
+
+        cm_f2 = ws.cell(row=2, column=6, value=rmse)
+        cm_f2.number_format = "0.00"
+        cm_f2.font          = Font(bold=True, size=10, color="1F4E79")
+        cm_f2.alignment     = Alignment(horizontal="center", vertical="center")
+        cm_f2.border        = border_thin
+
+        cm_g2 = ws.cell(row=2, column=7, value=max_err_pct / 100)
+        cm_g2.number_format = "0.00%"
+        cm_g2.font          = Font(bold=True, size=10,
+                                   color="375623" if max_err_pct <= 5 else
+                                   ("FF8C00" if max_err_pct <= 15 else "9C0006"))
+        cm_g2.alignment     = Alignment(horizontal="center", vertical="center")
+        cm_g2.border        = border_thin
         ws.row_dimensions[2].height = 22
 
         # ── ROW 3: parameter detail sub-headers ───────────────────────────────
         r_pts = [pt[0] for pt in locked]
         p_pts = [pt[1] for pt in locked]
         if model == "rational":
-            param_hdrs = ["a", "b", "c", "d", "R\u00b2 (det. coeff.)", "N points"]
+            param_hdrs = ["a", "b", "c", "d",
+                          "R\u00b2 (det. coeff.)", "RMSE (kPa)", "Max |err| %"]
             ra, rb, rc, rd = params
             param_vals = [
                 (ra, "0.000000"), (rb, "0.000000"),
                 (rc, "0.000000"), (rd, "0.000000"),
-                (r2, "0.000000"), (len(locked), "0"),
+                (r2, "0.000000"), (rmse, "0.00"), (max_err_pct / 100, "0.00%"),
             ]
         else:
             amp, expo = params
@@ -925,10 +943,10 @@ class CalibrateWindow(QWidget):
 
         # ── auto column widths ────────────────────────────────────────────────
         # Walk every populated cell and measure the rendered text length.
-        col_min_w = {i: 8 for i in range(1, 7)}   # sane floor per column
+        col_min_w = {i: 8 for i in range(1, 8)}   # sane floor per column
         for row_cells in ws.iter_rows():
             for cell in row_cells:
-                if cell.value is None or cell.column > 6:
+                if cell.value is None or cell.column > 7:
                     continue
                 # Approximate character width; number_format adds ~2 chars
                 raw = str(cell.value)
@@ -967,9 +985,9 @@ class CalibrateWindow(QWidget):
         def _worker():
             try:
                 from tools.calibrate.plot_model_comparison import run_comparison_from_xlsx
-                from tools.calibrate.verify import run_loo_from_xlsx
+                from tools.calibrate.verify import run_full_analysis_from_xlsx
                 run_comparison_from_xlsx(xlsx_path)
-                run_loo_from_xlsx(xlsx_path)
+                run_full_analysis_from_xlsx(xlsx_path)
                 print("[calibrate] all figures saved")
             except Exception as exc:
                 import traceback
